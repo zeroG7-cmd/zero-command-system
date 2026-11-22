@@ -17,7 +17,7 @@ var esc = function (s) {
 };
 var pct = function (n, d) { return d ? (n / d * 100).toFixed(1) + "%" : "0%"; };
 var DATA = null;
-var UI = { tier: "all", sec: 4, comp: null };
+var UI = { tier: "all", sec: 4, comp: null, selProject: null, selGroup: "TRIMS" };
 var LOGO = window.OFFICE_LOGO || "";
 
 var NAV = [
@@ -314,17 +314,35 @@ function viewContent() {
     return '<div class="stage' + (hot[s[0]] && s[1] === 0 ? " hot" : "") + '"><span class="lb">' + s[0] + "</span><b>" + s[1] + '</b><span class="nt">' + esc(s[2]) + '</span><span class="tg' + (s[3] === "YOU" || s[3] === "PREMIERE" ? " wip" : "") + '">' + s[3] + "</span></div>";
   }).join("") + "</div>";
   var label = { none: "UNTAGGED", hero: "HERO", broll: "B-ROLL", rej: "REJECT" };
-  var tagged = C.clips.filter(function (c) { return c.tag !== "none"; }).length;
-  var clips = C.clips.map(function (c, i) {
-    return '<div class="clip"><div class="thumb" aria-hidden="true">' + String(i + 1).padStart(2, "0") + '</div><div style="display:grid;gap:2px;min-width:0"><b>' + esc(c.name) + "</b><small>trim · " + mb(c.bytes) +
+  var sels = C.select || [];
+  if (!UI.selProject || !sels.some(function (x) { return x.project === UI.selProject; })) UI.selProject = C.select_default;
+  var cur = sels.filter(function (x) { return x.project === UI.selProject; })[0];
+  var projTabs = sels.map(function (x) {
+    return '<button type="button" class="fbtn' + (x.project === UI.selProject ? " on" : "") + '" data-act="selproj" data-v="' + esc(x.project) + '">' + esc(x.project) + (x.heroes ? " · " + x.heroes + "★" : "") + "</button>";
+  }).join("");
+  var groups = cur ? ["TRIMS", "RAW"].filter(function (g) { return cur.clips.some(function (c) { return c.group === g; }); }) : [];
+  if (groups.indexOf(UI.selGroup) < 0) UI.selGroup = groups[0] || "TRIMS";
+  var groupTabs = groups.length > 1 ? groups.map(function (g) {
+    var n = cur.clips.filter(function (c) { return c.group === g; }).length;
+    return '<button type="button" class="fbtn' + (g === UI.selGroup ? " on" : "") + '" data-act="selgroup" data-v="' + g + '">' + g + " · " + n + "</button>";
+  }).join("") : "";
+  var shown = cur ? cur.clips.filter(function (c) { return c.group === UI.selGroup; }) : [];
+  var clips = shown.map(function (c, i) {
+    return '<div class="clip"><div class="thumb" aria-hidden="true">' + String(i + 1).padStart(2, "0") + '</div><div style="display:grid;gap:2px;min-width:0"><b>' + esc(c.name) + "</b><small>" + esc(c.rel) + " · " + mb(c.bytes) +
       '</small></div><button type="button" class="ctag' + (c.tag !== "none" ? " " + c.tag : "") + '" data-act="tag" data-v="' + esc(c.key) + '" data-t="' + c.tag + '">' + label[c.tag] + "</button></div>";
-  }).join("") || '<div class="empty">No trims found in any project\'s edits/ folder</div>';
-  var sel = C.projects.filter(function (p) { return p.name === C.select_project; })[0];
-  var left = pn("SELECT · " + (C.select_project || "NO PROJECT"), tagged + " / " + C.clips.length + " TAGGED · " + C.heroes + " HERO",
-      clips + '<p class="nt">Tap a tag to cycle HERO, B-ROLL, REJECT. Tags save to operations/office/content_tags.json. This is the one stage where clicking is the real work.</p>') +
-    pn("BATCH · SHOWREEL V1", "CLEARS 2 READY ITEMS",
-      kv("Heroes picked", C.heroes + " clips") + kv("Target", "60 to 90s · 16:9 4K + 9:16 cut") + kv("When exported", "Footage edited clears · Portfolio 1 of 3", "color:#70ffb4") +
-      '<button class="btn main" type="button" data-act="premiere" data-v="' + esc(C.select_project || "") + '"' + (sel && sel.prproj.length ? "" : " disabled") + '><span>OPEN IN PREMIERE</span><small>' + (sel && sel.prproj.length ? ".prproj" : "no project file") + "</small></button>", true) +
+  }).join("") || '<div class="empty">No clips in this project yet</div>';
+  var byProj = {};
+  (C.hero_list || []).forEach(function (h) { byProj[h.project] = (byProj[h.project] || 0) + 1; });
+  var heroRows = Object.keys(byProj).map(function (k) { return kv(k, byProj[k] + " hero" + (byProj[k] > 1 ? "es" : "")); }).join("") || '<div class="empty">Tag clips as HERO in any project and they gather here</div>';
+  var left = pn("SELECT", (cur ? cur.tagged + " / " + cur.clips.length + " TAGGED IN " + cur.project.toUpperCase() : "NO FOOTAGE"),
+      '<div style="display:flex;flex-wrap:wrap;gap:6px">' + projTabs + "</div>" +
+      (groupTabs ? '<div style="display:flex;flex-wrap:wrap;gap:6px"><span class="lb" style="align-self:center;margin-right:4px">SHOW</span>' + groupTabs + "</div>" : "") +
+      clips + '<p class="nt">Pick a project, tap a tag to cycle HERO, B-ROLL, REJECT. Heroes from every project gather in the batch below. Trims are your cut-down clips in edits/, RAW is the original footage.</p>') +
+    pn("BATCH · HEROES BIN", C.heroes + " HEROES ACROSS " + Object.keys(byProj).length + " PROJECTS",
+      heroRows +
+      '<button class="btn main" type="button" data-act="heroesbin" data-v="Website Hero Reel"' + (C.heroes ? "" : " disabled") + '><span>MAKE HEROES BIN</span><small>for Website Hero Reel</small></button>' +
+      '<p class="nt">Saves a bin of every hero clip into <b>Website Hero Reel/edits/</b> and opens that folder. In Premiere: <b>File &gt; Import</b> and pick the heroes_….xml file. Clips stay where they are, nothing is copied.</p>' +
+      '<button class="btn" type="button" data-act="premiere" data-v="' + esc(UI.selProject || "") + '"' + ((C.projects.filter(function (p) { return p.name === UI.selProject; })[0] || { prproj: [] }).prproj.length ? "" : " disabled") + '><span>OPEN ' + esc((UI.selProject || "").toUpperCase()) + ' IN PREMIERE</span><small>its existing .prproj</small></button>', true) +
     pn("PROJECTS · FOLDER SCAN", "zeroGravity-media/projects", C.projects.map(function (p) {
       var stage = p.exports.length ? "EXPORTED" : p.trims.length ? "TRIMMED" : p.misplaced_cuts.length ? "CHECK" : p.raw ? "RAW" : p.empty ? "EMPTY" : "RAW";
       var cls = { EXPORTED: "done", TRIMMED: "wip", CHECK: "conf", RAW: "todo", EMPTY: "todo" }[stage];
@@ -412,6 +430,12 @@ document.addEventListener("click", function (ev) {
   else if (act === "verify") {
     el.disabled = true; toast("Reading the file...");
     post("/business/evidence/" + encodeURIComponent(v) + "/verify").then(function (r) { load(r.message || (r.ok ? "Verified" : "Not verified")); });
+  }
+  else if (act === "selproj") { UI.selProject = v; UI.selGroup = "TRIMS"; render(); }
+  else if (act === "selgroup") { UI.selGroup = v; render(); }
+  else if (act === "heroesbin") {
+    el.disabled = true; toast("Building heroes bin...");
+    post("/business/content/heroes_bin", { project: v }).then(function (r) { load(r.message || (r.ok ? "Heroes bin saved" : "Couldn't build the bin")); });
   }
   else if (act === "premiere") {
     post("/business/content/open", { project: v }).then(function (r) { toast(r.message || (r.ok ? "Opening Premiere" : "Couldn't open")); });

@@ -122,6 +122,21 @@ def _videos(folder: Path) -> list[Path]:
     return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXT)
 
 
+def _videos_deep(folder: Path) -> list[Path]:
+    """Videos in folder and its subfolders, skipping folders that start with
+    "_" (scratch such as _claude_previews) and music_options."""
+    if not folder.is_dir():
+        return []
+    out = []
+    for p in sorted(folder.rglob("*")):
+        rel = p.relative_to(folder).parts
+        if any(part.startswith("_") or part == "music_options" for part in rel[:-1]):
+            continue
+        if p.is_file() and p.suffix.lower() in VIDEO_EXT:
+            out.append(p)
+    return out
+
+
 def _manifests() -> list[dict[str, Any]]:
     folder = Path(ZEROGRAVITY_ROOT) / "media" / "manifests"
     found = []
@@ -153,7 +168,7 @@ def scan_media() -> dict[str, Any]:
         for folder in sorted(p for p in root.iterdir() if p.is_dir()):
             raw = _videos(folder / "raw")
             edits_dir = folder / "edits"
-            edits = _videos(edits_dir)
+            edits = _videos_deep(edits_dir)
             prproj = sorted(edits_dir.glob("*.prproj")) if edits_dir.is_dir() else []
             prproj += sorted((folder / "premiere pro").glob("*.prproj")) if (folder / "premiere pro").is_dir() else []
             exports = _videos(folder / "exports")
@@ -170,7 +185,8 @@ def scan_media() -> dict[str, Any]:
             projects.append({
                 "name": folder.name,
                 "raw": len(raw),
-                "trims": [{"name": p.name, "bytes": p.stat().st_size, "seconds": None} for p in edits if p.name not in misplaced],
+                "trims": [{"name": p.name, "rel": p.relative_to(folder).as_posix(), "bytes": p.stat().st_size} for p in edits if p.name not in misplaced],
+                "raw_clips": [{"name": p.name, "rel": p.relative_to(folder).as_posix(), "bytes": p.stat().st_size} for p in raw],
                 "prproj": [str(p) for p in prproj],
                 "exports": export_info,
                 "misplaced_cuts": misplaced,
@@ -565,12 +581,24 @@ def content_status(media: dict[str, Any]) -> dict[str, Any]:
             needs.append({"title": p["name"], "sub": sub, "ev": "Update the manifest's rights", "tag": "PERMISSION", "cls": "conf"})
         if p["empty"] and not p["manifest_id"]:
             needs.append({"title": p["name"], "sub": "Empty project folder", "ev": "", "tag": "CLEAN UP", "cls": "todo"})
-    select = max(projects, key=lambda p: len(p["trims"]), default=None)
-    clips = []
-    if select:
-        for t in select["trims"]:
-            key = f"{select['name']}/{t['name']}"
-            clips.append({**t, "key": key, "tag": tags.get(key, "none")})
+    # Select works across every project with footage. Trim keys stay
+    # "<project>/<file>" (what build 1 saved); raw clips use "<project>/raw/<file>".
+    select = []
+    hero_list = []
+    for p in projects:
+        clips = []
+        for group, items in (("TRIMS", p["trims"]), ("RAW", p["raw_clips"])):
+            for c in items:
+                key = f"{p['name']}/{c['name']}" if group == "TRIMS" and c["rel"].count("/") == 1 else f"{p['name']}/{c['rel']}"
+                tag = tags.get(key, "none")
+                clips.append({**c, "key": key, "group": group, "tag": tag})
+                if tag == "hero":
+                    hero_list.append({"project": p["name"], "name": c["name"], "key": key})
+        if clips:
+            select.append({"project": p["name"], "type": p["type"], "clips": clips,
+                           "tagged": sum(1 for c in clips if c["tag"] != "none"),
+                           "heroes": sum(1 for c in clips if c["tag"] == "hero")})
+    default_select = max(select, key=lambda s_: len(s_["clips"]))["project"] if select else None
     stages = [
         ["CAPTURE", sum(p["raw"] for p in projects), "clips shot", "FLIGHTS"],
         ["INGEST", sum(1 for p in projects if p["manifest_id"]), "projects with manifest", "AUTO"],
@@ -584,7 +612,7 @@ def content_status(media: dict[str, Any]) -> dict[str, Any]:
     ]
     return {"root": media["root"], "exists": media["exists"], "ffprobe": media["ffprobe"],
             "projects": projects, "stages": stages, "needs": needs,
-            "select_project": select["name"] if select else None, "clips": clips, "heroes": heroes}
+            "select": select, "select_default": default_select, "hero_list": hero_list, "heroes": heroes}
 
 
 @business_office_bp.post("/content/tag")
@@ -612,6 +640,86 @@ def open_premiere():
         return jsonify({"ok": False, "message": "Opening Premiere only works on Windows"}), 400
     os.startfile(project["prproj"][0])  # noqa: S606 - local desktop app, path comes from our own scan
     return jsonify({"ok": True, "message": f"Opening {Path(project['prproj'][0]).name}"})
+
+
+def _probe(path: Path) -> dict[str, Any]:
+    """Frame rate, frame count and size for the Premiere bin. Falls back to
+    30 fps / unknown length when ffprobe isn't available."""
+    info = {"fps": 30, "frames": 0, "w": 1920, "h": 1080}
+    if not _FFPROBE:
+        return info
+    try:
+        out = subprocess.run([_FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                              "stream=width,height,r_frame_rate:format=duration", "-of", "json", str(path)],
+                             capture_output=True, text=True, timeout=20, check=False)
+        data = json.loads(out.stdout or "{}")
+        st = (data.get("streams") or [{}])[0]
+        num, _, den = str(st.get("r_frame_rate", "30/1")).partition("/")
+        fps = float(num) / float(den or 1) if float(den or 1) else 30.0
+        dur = float((data.get("format") or {}).get("duration") or 0)
+        info.update(fps=fps, frames=int(round(dur * fps)), w=int(st.get("width") or 1920), h=int(st.get("height") or 1080))
+    except (OSError, ValueError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        pass
+    return info
+
+
+def _xml_escape(text: str) -> str:
+    return (text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def _rate_xml(fps: float) -> str:
+    ntsc = abs(fps - round(fps)) > 0.01
+    timebase = int(round(fps))
+    return f"<rate><timebase>{timebase}</timebase><ntsc>{'TRUE' if ntsc else 'FALSE'}</ntsc></rate>"
+
+
+@business_office_bp.post("/content/heroes_bin")
+def heroes_bin():
+    """Write every HERO clip into a Final Cut XML bin that Premiere imports
+    (File > Import), saved in the target project's edits/ folder, then open
+    that folder. Clips are referenced where they are, nothing is copied."""
+    body = request.get_json(silent=True) or {}
+    target = str(body.get("project", "Website Hero Reel"))
+    root = _media_root() / "projects"
+    tags = _load_json(_tags_path(), {"tags": {}}).get("tags", {})
+    heroes = []
+    for key, tag in sorted(tags.items()):
+        if tag != "hero":
+            continue
+        project, _, rest = key.partition("/")
+        candidates = [root / project / rest, root / project / "edits" / rest]
+        path = next((c for c in candidates if c.is_file()), None)
+        if path:
+            heroes.append((project, path))
+    if not heroes:
+        return jsonify({"ok": False, "message": "No HERO clips tagged yet"}), 400
+    if not _FFPROBE:
+        return jsonify({"ok": False, "message": "Install ffprobe first (winget install Gyan.FFmpeg), then reopen the app: the bin needs each clip's length"}), 400
+    target_dir = root / target / "edits"
+    if not target_dir.parent.is_dir():
+        return jsonify({"ok": False, "message": f"No project folder called {target}"}), 404
+    target_dir.mkdir(exist_ok=True)
+    clips_xml = []
+    for i, (project, path) in enumerate(heroes, 1):
+        info = _probe(path)
+        url = "file://localhost/" + urllib.request.pathname2url(str(path)).lstrip("/")
+        name = _xml_escape(f"{project} · {path.name}")
+        clips_xml.append(
+            f'<clip id="clip-{i}"><name>{name}</name><duration>{info["frames"]}</duration>{_rate_xml(info["fps"])}'
+            f'<media><video><track><clipitem id="item-{i}"><name>{name}</name>'
+            f'<file id="file-{i}"><name>{_xml_escape(path.name)}</name><pathurl>{_xml_escape(url)}</pathurl>'
+            f'{_rate_xml(info["fps"])}<duration>{info["frames"]}</duration>'
+            f'<media><video><samplecharacteristics><width>{info["w"]}</width><height>{info["h"]}</height></samplecharacteristics></video></media>'
+            f'</file></clipitem></track></video></media></clip>'
+        )
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    out = target_dir / f"heroes_{stamp}.xml"
+    out.write_text('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE xmeml>\n<xmeml version="4"><bin><name>'
+                   + _xml_escape(f"Heroes {stamp}") + "</name><children>" + "".join(clips_xml)
+                   + "</children></bin></xmeml>\n", encoding="utf-8")
+    if hasattr(os, "startfile"):
+        os.startfile(str(target_dir))  # noqa: S606 - opens our own folder in Explorer
+    return jsonify({"ok": True, "message": f"{len(heroes)} heroes saved to {target}/edits/{out.name}. In Premiere: File > Import, pick that file"})
 
 
 # ---------------------------------------------------------------- judge routes
