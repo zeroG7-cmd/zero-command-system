@@ -34,24 +34,12 @@ var root = $("root"), page = $("page"), mv = $("mv");
 var DATA = null;
 var DAY = null;
 
-var NAV = [
-  ["overview", "HOME", "Overview"], ["learning", "LEARN", "Learning"],
-  ["execution", "EXEC", "Execution"], ["flights", "FLIGHT", "Flights"],
-  ["tasks", "TASKS", "Tasks"], ["fitness", "FIT", "Fitness"],
-  ["journal", "JOURNAL", "Journal"], ["analytics", "STATS", "Analytics"],
-  ["achievements", "ACHV", "Achievements"], ["challenges", "CHAL", "Challenges"]
-];
-var CRUMB = {
-  overview: "OVERVIEW", learning: "LEARNING", execution: "EXECUTION", flights: "FLIGHTS",
-  tasks: "TASKS", fitness: "FITNESS", journal: "JOURNAL", analytics: "ANALYTICS",
-  achievements: "ACHIEVEMENTS", challenges: "CHALLENGES", tree: "SKILL TREE", skill: "LEARNING"
-};
 var ORDER = ["CON", "INT", "STR", "DEX", "DISC", "WILL", "SPIRIT"];
 
 var toastT;
 function toast(m) {
   var t = $("toast"); t.textContent = m; t.classList.add("on");
-  clearTimeout(toastT); toastT = setTimeout(function () { t.classList.remove("on"); }, 2600);
+  clearTimeout(toastT); toastT = setTimeout(function () { t.classList.remove("on"); }, Math.max(2600, String(m).length * 70));
 }
 
 function titleFor(level) {
@@ -83,7 +71,13 @@ function arc(r, a0, a1) {
 function statMap() {
   var ov = (DATA && DATA.overview) || {};
   var byName = {};
-  (ov.main_stats || []).forEach(function (s) { byName[s.name] = s; });
+  // overview.main_stats carries levels but no XP; analytics has XP per stat.
+  var an = ((DATA && DATA.analytics) || {}).stats || {};
+  (ov.main_stats || []).forEach(function (s) {
+    var copy = {}; Object.keys(s).forEach(function (k) { copy[k] = s[k]; });
+    if (copy.xp == null && an[s.name]) copy.xp = an[s.name].xp || 0;
+    byName[s.name] = copy;
+  });
   return byName;
 }
 function bestStat() {
@@ -105,7 +99,7 @@ function coreSvg(size) {
   var hex = [0, 1, 2, 3, 4, 5].map(function (i) { var p = polar(31, -90 + i * 60); return p[0].toFixed(1) + "," + p[1].toFixed(1); }).join(" ");
   var small = size < 80;
   var overall = (ov.overall || 0).toFixed(2);
-  return '<svg class="core" viewBox="-6 -6 132 132" width="' + size + '" height="' + size + '" role="img" aria-label="Overall rating ' + overall + '. Open analytics." data-go="analytics">'
+  return '<svg class="core" viewBox="-6 -6 132 132" width="' + size + '" height="' + size + '" role="img" aria-label="Overall rating ' + overall + '. Open analytics." data-go="progress/stats">'
     + '<g class="spin"><circle cx="60" cy="60" r="57" fill="none" stroke="rgba(112,255,180,.5)" stroke-width="1.5" stroke-dasharray="1 5.5"/></g>'
     + '<circle cx="60" cy="60" r="38" fill="rgba(8,16,13,.85)"/>' + s
     + '<polygon class="hex" points="' + hex + '" fill="rgba(112,255,180,.06)" stroke="rgba(112,255,180,.55)" stroke-width="1.5"/>'
@@ -114,21 +108,79 @@ function coreSvg(size) {
 }
 
 document.addEventListener("click", function (e) {
-  var c = e.target.closest && e.target.closest("[data-go]");
+  if (!e.target.closest) return;
+  // links that open the Library on one course (home TODAY, LEARN hub)
+  var st = e.target.closest("[data-seltrack]");
+  if (st) { learningState.selTrack = st.getAttribute("data-seltrack"); learningState.flashTrack = learningState.selTrack; }
+  var c = e.target.closest("[data-go]");
   if (c) location.hash = c.getAttribute("data-go");
 });
 
-/* ---------- chrome: nav ring, brand, level badge, crumb ---------- */
-function renderChrome(view) {
-  var ov = (DATA && DATA.overview) || {};
-  $("ring").innerHTML = NAV.map(function (n) {
-    return '<a class="hub' + (n[0] === view ? " on" : "") + '" href="#' + n[0] + '" aria-label="' + esc(n[2]) + '">' + n[1] + "</a>";
+/* ---------- structure: one home and three wings, each a hub with rooms.
+ * Route shape: #overview | #<wing> | #<wing>/<room>[/<extra>]
+ * e.g. #learn, #learn/library, #learn/concepts/python, #progress/tree/INT.
+ * The old flat hub names (#learning, #tasks, #tree/INT, #skill/python...)
+ * still work: LEGACY_ROUTES rewrites them, so old links, server redirects
+ * and bookmarks land in the right room. ---------- */
+var WINGS = [
+  { key: "learn", label: "LEARN", rooms: [["library", "LIBRARY"], ["concepts", "CONCEPT MAP"], ["notebook", "NOTEBOOK"], ["import", "IMPORT & SYNC"]] },
+  { key: "train", label: "TRAIN", rooms: [["ops", "DAILY OPS"], ["projects", "PROJECTS"], ["flights", "FLIGHT DECK"], ["gym", "GYM"], ["journal", "JOURNAL"]] },
+  { key: "progress", label: "PROGRESS", rooms: [["tree", "SKILL TREE"], ["stats", "STATS"], ["achievements", "ACHIEVEMENTS"], ["challenges", "CHALLENGES"]] }
+];
+var WING_BY_KEY = {};
+WINGS.forEach(function (w) { WING_BY_KEY[w.key] = w; });
+var LEGACY_ROUTES = {
+  learning: "learn/library", execution: "train/projects", flights: "train/flights", tasks: "train/ops",
+  fitness: "train/gym", journal: "train/journal", analytics: "progress/stats",
+  achievements: "progress/achievements", challenges: "progress/challenges", tree: "progress/tree", skill: "learn/concepts"
+};
+// Rooms reuse the styling of the hub view they grew out of (CSS keys off data-view).
+var ROOM_VIEW = {
+  "learn/library": "learning", "learn/concepts": "learning", "learn/notebook": "learning", "learn/import": "learning",
+  "train/ops": "tasks", "train/projects": "execution", "train/flights": "flights", "train/gym": "fitness", "train/journal": "journal",
+  "progress/tree": "tree", "progress/stats": "analytics", "progress/achievements": "achievements", "progress/challenges": "challenges"
+};
+// Analytics reports XP per hub; each hub's XP is logged in one room.
+var HUB_ROUTE = { learning: "learn/library", tasks: "train/ops", execution: "train/projects", flights: "train/flights", fitness: "train/gym", journal: "train/journal" };
+function hubHref(key) { return "#" + (HUB_ROUTE[key] || "overview"); }
+function roomLabel(wing, room) {
+  var w = WING_BY_KEY[wing];
+  var r = w ? w.rooms.filter(function (x) { return x[0] === room; })[0] : null;
+  return r ? r[1] : String(room || "").toUpperCase();
+}
+var RT = { wing: null, room: null, extra: [], crumbExtra: null };  // the route being shown
+
+/* ---------- chrome: wing nav, breadcrumb, room strip, level badge ---------- */
+function renderCrumb() {
+  // Each part carries a class so narrow screens can drop the front of the
+  // trail (the wing tabs already show where you are) and keep the room name.
+  var segs = [["c-root", '<a href="/">ZERO COMMAND</a>'], ["c-root", '<a href="#overview">OPERATOR</a>']];
+  if (RT.wing) segs.push(["c-wing", '<a href="#' + RT.wing + '">' + WING_BY_KEY[RT.wing].label + '</a>']);
+  if (RT.room) segs.push(["c-room", '<a href="#' + RT.wing + '/' + RT.room + '">' + esc(roomLabel(RT.wing, RT.room)) + '</a>']);
+  if (RT.crumbExtra) segs.push(["c-extra", '<span>' + esc(RT.crumbExtra) + '</span>']);
+  var last = segs.length - 1;
+  $("crumb").innerHTML = segs.map(function (sg, i) {
+    return i === last ? '<b class="' + sg[0] + '">' + sg[1] + '</b>' : '<span class="' + sg[0] + '">' + sg[1] + ' / </span>';
   }).join("");
+}
+function setCrumbExtra(label) { RT.crumbExtra = label; renderCrumb(); }
+function renderChrome() {
+  var ov = (DATA && DATA.overview) || {};
+  $("ring").innerHTML = '<a class="wtab' + (!RT.wing ? " on" : "") + '" href="#overview">HOME</a>'
+    + WINGS.map(function (w) {
+      return '<a class="wtab w-' + w.key + (RT.wing === w.key ? " on" : "") + '" href="#' + w.key + '"><i aria-hidden="true"></i>' + w.label + '</a>';
+    }).join("");
+  var w = RT.wing ? WING_BY_KEY[RT.wing] : null;
+  $("rooms").innerHTML = w
+    ? '<a href="#' + w.key + '"' + (!RT.room ? ' class="on"' : "") + '>HUB</a>' + w.rooms.map(function (r, i) {
+      return '<a href="#' + w.key + '/' + r[0] + '"' + (RT.room === r[0] ? ' class="on"' : "") + '>' + (i < 9 ? "0" : "") + (i + 1) + " " + esc(r[1]) + '</a>';
+    }).join("")
+    : "";
   $("minicore").innerHTML = coreSvg(48);
   $("minisub").textContent = titleFor(ov.operator_level || 0);
   $("badgelv").textContent = ov.operator_level || 0;
   $("badgetitle").textContent = titleFor(ov.operator_level || 0).toUpperCase();
-  $("crumb").innerHTML = "<a class=\"crumb-home\" href=\"/\">ZERO COMMAND</a> <b>/ " + (CRUMB[view] || view.toUpperCase()) + "</b>";
+  renderCrumb();
 }
 
 /* ---------- overview ---------- */
@@ -187,7 +239,7 @@ function openStat(k) {
     + '<div class="clist">' + (tops.length ? tops.map(function (x) {
         return '<div class="c"><span>' + esc(x.name) + '</span><em>L' + x.level + ' / ' + fmt(x.xp) + ' XP</em><div class="pb"><i style="width:' + Math.round(x.progress) + '%"></i></div></div>';
       }).join("") : "<p>No XP in this attribute yet.</p>") + '</div>'
-    + '<a class="btn main" href="#tree/' + k + '"><span>OPEN IN SKILL TREE</span><small>full page</small></a>';
+    + '<a class="btn main" href="#progress/tree/' + k + '"><span>OPEN IN SKILL TREE</span><small>full page</small></a>';
   det.classList.add("open"); $("cx").onclick = closeDet;
 }
 function openSkill(cap) {
@@ -198,6 +250,7 @@ function openSkill(cap) {
   var capId = Object.keys(slugs).filter(function (id) { return slugs[id] === cap.slug; })[0];
   var concepts = ((DATA.overview || {}).concepts_by_capability || {})[capId] || [];
   var sorted = concepts.slice().sort(function (a, b) { return b.xp - a.xp; });
+  var topXp = sorted.length ? Math.max(1, sorted[0].xp) : 1;
   var det = $("detail");
   det.innerHTML = '<header><div><h2>' + esc(cap.name.toUpperCase()) + '</h2><div class="path">LEVEL ' + cap.level + '</div></div><button class="x" id="cx" type="button" aria-label="Close">x</button></header>'
     + (cap.description ? "<p>" + esc(cap.description) + "</p>" : "")
@@ -205,16 +258,16 @@ function openSkill(cap) {
     + '<div class="pb" style="margin:6px 0"><i style="width:' + Math.round(cap.coverage || 0) + '%"></i></div>'
     + '<div class="dl"><span>CONCEPTS</span><span>' + sorted.length + '</span></div>'
     + '<div class="clist">' + (sorted.length ? sorted.map(function (c) {
-        return '<div class="c' + (c.xp ? "" : " zero") + '"><span>' + esc(c.name) + '</span><em>L' + c.level + ' / ' + fmt(c.xp) + ' XP</em><div class="pb"><i style="width:' + (c.xp % 100) + '%"></i></div></div>';
+        return '<div class="c' + (c.xp ? "" : " zero") + '"><span>' + esc(c.name) + '</span><em>L' + c.level + ' / ' + fmt(c.xp) + ' XP</em><div class="pb"><i style="width:' + Math.round((c.xp / topXp) * 100) + '%"></i></div></div>';
       }).join("") : "<p>No concept map for this capability yet.</p>") + '</div>'
-    + '<a class="btn main" href="#skill/' + encodeURIComponent(cap.slug) + '"><span>OPEN SKILL PAGE</span><small>full page</small></a>';
+    + '<a class="btn main" href="#learn/concepts/' + encodeURIComponent(cap.slug) + '"><span>OPEN SKILL PAGE</span><small>full page</small></a>';
   det.classList.add("open"); $("cx").onclick = closeDet;
 }
 function renderOverview() {
   var ov = DATA.overview || {};
   if (ov.overview_error || !DATA.overview) {
     $("stats").innerHTML = empty((DATA.overview_error) || "Overview data unavailable.");
-    $("skills").innerHTML = ""; $("trio").innerHTML = ""; $("ladder").innerHTML = "";
+    $("skills").innerHTML = ""; $("trio").innerHTML = ""; $("today").innerHTML = ""; $("wingbtns").innerHTML = "";
     $("lv").textContent = "-"; $("rtitle").textContent = ""; $("xp").innerHTML = ""; $("chip").textContent = "";
     $("bigcore").innerHTML = coreSvg(96);
     return;
@@ -246,11 +299,7 @@ function renderOverview() {
   $("rtitle").textContent = titleFor(ov.operator_level || 0).toUpperCase();
   var into = Math.max(0, (ov.next_level_xp || 0) - (ov.xp_to_next_level || 0));
   $("xp").innerHTML = '<div class="rw"><span>XP</span><span>' + fmt(ov.total_xp) + ' total</span></div><div class="progress"><i style="width:' + (ov.level_progress || 0) + '%"></i></div><div class="rw"><span>' + fmt(ov.xp_to_next_level) + ' to level ' + ((ov.operator_level || 0) + 1) + '</span><span>' + Math.round(ov.level_progress || 0) + '%</span></div>';
-  var ti = [["Initiate", "0-4", 0], ["Developing Operator", "5-9", 5], ["R&D Operator", "10+", 10], ["Systems Architect", "20+", 20]];
-  $("ladder").innerHTML = ti.map(function (t, i) {
-    var nx = ti[i + 1] ? ti[i + 1][2] : 1e9;
-    return "<div" + ((ov.operator_level || 0) >= t[2] && (ov.operator_level || 0) < nx ? ' class="now"' : "") + "><span>" + t[0] + "</span><span>" + t[1] + "</span></div>";
-  }).join("");
+  renderToday();
 }
 
 /* ---------- execution ---------- */
@@ -294,7 +343,7 @@ function renderExecution() {
   }).join("") || empty("No execution records yet.");
   setPage("g21",
     pn("LOG PROJECT / EXPERIMENT", "", '<div class="two"><label class="f">TITLE<input id="ex-title" type="text" placeholder="What did you build?"></label><label class="f">TYPE<select id="ex-type"><option value="project">Project</option><option value="experiment">Experiment</option></select></label></div>'
-      + '<div class="two"><label class="f">SCOPE<select id="ex-scope">' + Object.keys(ex.xp_by_scope || {}).map(function (s) { return '<option value="' + s + '">' + s.toUpperCase() + " (" + ex.xp_by_scope[s] + " XP)</option>"; }).join("") + '</select></label><div></div></div>'
+      + '<div class="two"><label class="f">SCOPE<select id="ex-scope">' + Object.keys(ex.xp_by_scope || {}).sort(function (a, b) { return ex.xp_by_scope[a] - ex.xp_by_scope[b]; }).map(function (s) { return '<option value="' + s + '"' + (s === "medium" ? " selected" : "") + '>' + s.toUpperCase() + " (" + ex.xp_by_scope[s] + " XP)</option>"; }).join("") + '</select></label><div></div></div>'
       + '<div class="sec">CAPABILITY</div><div class="two"><label class="f">STAT<select id="ex-stat"></select></label><label class="f">CATEGORY<select id="ex-cat"></select></label></div>'
       + '<div class="two"><label class="f">SUBCATEGORY<select id="ex-sub"></select></label><label class="f">CAPABILITY<select id="ex-cap"></select></label></div>'
       + '<button type="button" class="btn main" id="ex-submit"><span>LOG COMPLETION</span></button>')
@@ -430,7 +479,7 @@ function renderChallenges() {
       title: $("ch-title").value, source: "self",
     }, "challenges");
   };
-  page.addEventListener("click", function handler(e) {
+  page.onclick = function (e) {
     var cancel = e.target.closest("[data-cancel]");
     if (cancel) { postJSON("/operator/challenges/api/" + encodeURIComponent(cancel.dataset.cancel) + "/cancel", {}, "challenges"); return; }
     var sugg = e.target.closest("[data-sugg]");
@@ -444,7 +493,7 @@ function renderChallenges() {
         }, "challenges");
       } catch (err) { /* ignore malformed suggestion */ }
     }
-  }, { once: true });
+  };
 }
 
 /* ---------- tasks (real form submit, backend expects form-encoded) ---------- */
@@ -456,8 +505,10 @@ function renderTasks() {
   }).join("");
   var catalog = tk.catalog || [];
   var logRows = (tk.day_log || []).map(function (l) {
-    return '<div class="row dim"><b>' + esc(l.capability || "") + '</b><small>' + (l.hours || 0) + 'h / ' + fmt(l.xp || 0) + ' XP</small><span class="r"></span></div>';
-  }).join("") || empty("Nothing logged today.");
+    var when = l.created_at ? new Date(l.created_at) : null;
+    var whenTxt = when && !isNaN(when.getTime()) ? when.toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : "";
+    return '<div class="row plain dim"><b>' + esc(l.capability || "") + '</b><small>' + (l.hours || 0) + 'h / ' + fmt(l.xp || 0) + ' XP</small><span class="r">' + esc(whenTxt) + '</span></div>';
+  }).join("") || empty("Nothing logged on a " + (tk.active_day.label || "this day") + " yet.");
   setPage("g21",
     pn(tk.active_day.focus || "TASKS", "", '<div class="days" id="tk-days">' + dayBtns + '</div><p class="note" style="margin-top:8px">' + esc(tk.active_day.desc || "") + '</p>', "sp2")
     + pn("LOG SESSION", "", '<form method="post" action="/operator/tasks/log" id="tk-form">'
@@ -466,7 +517,7 @@ function renderTasks() {
         + '<div class="two"><label class="f">SUBCATEGORY<select name="subcategory" id="tk-sub"></select></label><label class="f">CAPABILITY<select name="capability" id="tk-cap"></select></label></div>'
         + '<label class="f">HOURS<input name="hours" type="number" min="0.1" max="24" step="0.1" value="1"></label>'
         + '<button type="submit" class="btn main"><span>LOG SESSION</span></button></form>')
-    + pn("TODAY'S LOG", "", '<div class="btns">' + logRows + '</div>')
+    + pn("RECENT " + String(tk.active_day.label || "").toUpperCase() + " SESSIONS", "", '<div class="btns">' + logRows + '</div>')
   );
   $("tk-days").onclick = function (e) {
     var b = e.target.closest("[data-day]"); if (!b) return;
@@ -574,7 +625,7 @@ function renderJournal() {
     + '</div></form>';
 
   var entries = (jo.entries || []).slice(0, 12).map(function (e) {
-    return '<div class="row dim"><b>' + esc(e.title || "") + '</b><small>' + esc((e.entry_types || []).join(", ")) + '</small><span class="r">' + fmt(e.base_xp || e.xp || 0) + ' XP</span></div>';
+    return '<div class="row plain dim"><b>' + esc(e.title || "") + '</b><small>' + esc((e.entry_types || []).join(", ")) + '</small><span class="r">' + fmt(e.base_xp || e.xp || 0) + ' XP</span></div>';
   }).join("") || empty("No journal entries yet.");
 
   setPage("g21",
@@ -669,11 +720,10 @@ function openNotebook(trackId, unitId) {
   // opens from the Courses tab's unit chips, but keeping view/mapCapability
   // around means closing it back out doesn't silently reset an unrelated
   // part of the panel's state.
-  learningState = {
-    view: learningState.view, mapCapability: learningState.mapCapability,
-    openTrack: trackId, openUnit: unitId || null, nb: null, nbLoading: true, nbError: null,
-  };
-  renderLearning();
+  learningState.openTrack = trackId; learningState.openUnit = unitId || null;
+  learningState.nb = null; learningState.nbLoading = true; learningState.nbError = null;
+  if (RT.room === "library") learningState.selTrack = trackId;
+  rerenderLearn();
   var url = "/operator/learning/tracks/" + encodeURIComponent(trackId) + "/notebook";
   if (unitId) url += "?unit_id=" + encodeURIComponent(unitId);
   fetch(url)
@@ -682,17 +732,15 @@ function openNotebook(trackId, unitId) {
       learningState.nbLoading = false;
       if (!res.ok) { learningState.nbError = (res.d && res.d.error) || "Couldn’t load this unit."; }
       else { learningState.nb = res.d; }
-      renderLearning();
+      rerenderLearn();
     })
-    .catch(function () { learningState.nbLoading = false; learningState.nbError = "Network error."; renderLearning(); });
+    .catch(function () { learningState.nbLoading = false; learningState.nbError = "Network error."; rerenderLearn(); });
 }
-function closeNotebook() {
-  learningState = {
-    view: learningState.view, mapCapability: learningState.mapCapability,
-    openTrack: null, openUnit: null, nb: null, nbLoading: false, nbError: null,
-  };
-  renderLearning();
+function closeNotebookState() {
+  learningState.openTrack = null; learningState.openUnit = null;
+  learningState.nb = null; learningState.nbLoading = false; learningState.nbError = null;
 }
+function closeNotebook() { closeNotebookState(); rerenderLearn(); }
 function saveNotebook() {
   var nb = learningState.nb; if (!nb) return Promise.resolve();
   var payload = {};
@@ -711,6 +759,7 @@ function saveNotebook() {
         var s = $("nb-stat-" + key); if (s) { s.classList.add("saved"); s.textContent = "SAVED"; }
       });
       toast("Notebook saved");
+      loadNotebookIndex(true);
     })
     .catch(function () { toast("Network error - nothing saved."); });
 }
@@ -720,13 +769,32 @@ function completeUnit() {
   saveNotebook().then(function () {
     var fd = new FormData();
     if (unitId) fd.append("unit_id", unitId);
-    return fetch("/operator/learning/tracks/" + encodeURIComponent(trackId) + "/complete", { method: "POST", body: fd });
-  }).then(function () {
+    // Accept: JSON makes the server answer with what really happened
+    // (ok / completed / already_completed) instead of redirecting. Before,
+    // this always said "Unit complete", even when the engine failed.
+    return fetch("/operator/learning/tracks/" + encodeURIComponent(trackId) + "/complete", {
+      method: "POST", body: fd, headers: { "Accept": "application/json" },
+    }).then(function (r) { return r.json().catch(function () { return { ok: r.ok }; }); });
+  }).then(function (res) {
+    var lines = res && res.output ? String(res.output).split("\n") : [];
+    if (!res || !res.ok) {
+      toast("Not completed: " + (lines.filter(Boolean).pop() || "the learning engine failed."));
+      return;
+    }
+    if (res.already_completed) { toast("Already completed, nothing changed"); return; }
+    if (!res.completed) {
+      // The engine checks the unit's evidence files. Say what's missing
+      // and keep the notebook open, instead of claiming it's done.
+      var missing = lines.filter(function (l) { return /\[MISSING\]/.test(l); })
+        .map(function (l) { return l.replace(/\[MISSING\]/, "").trim(); });
+      toast(missing.length ? "Not complete yet. Missing: " + missing.join(", ") : "Not complete yet: " + (lines.filter(Boolean).pop() || ""));
+      return;
+    }
     toast("Unit complete");
-    closeNotebook();
-    return fetchData(DAY);
-  }).then(function () { route(); })
-    .catch(function () { toast("Network error."); });
+    closeNotebookState();
+    learningState.nbIndex = null;
+    return fetchData(DAY).then(function () { route(); });
+  }).catch(function () { toast("Network error."); });
 }
 function renderEvidenceChips() {
   var el = $("nb-chips"); if (!el) return;
@@ -778,9 +846,10 @@ function wireNotebookFields() {
   var completeBtn = $("nb-complete"); if (completeBtn) completeBtn.onclick = completeUnit;
   var closeBtn = $("nb-close"); if (closeBtn) closeBtn.onclick = closeNotebook;
 }
-function renderNotebookPanel() {
+function renderNotebookPanel(closeLabel) {
+  closeLabel = closeLabel || "CLOSE";
   if (learningState.nbLoading) return pn("NOTEBOOK", "", empty("Loading…"));
-  if (learningState.nbError) return pn("NOTEBOOK", "", '<div class="jpreview" style="border-color:var(--bad)">' + esc(learningState.nbError) + '</div><button type="button" class="btn" id="nb-close" style="margin-top:10px"><span>CLOSE</span></button>');
+  if (learningState.nbError) return pn("NOTEBOOK", "", '<div class="jpreview" style="border-color:var(--bad)">' + esc(learningState.nbError) + '</div><button type="button" class="btn" id="nb-close" style="margin-top:10px"><span>' + esc(closeLabel) + '</span></button>');
   var nb = learningState.nb;
   if (!nb) return pn("NOTEBOOK", "", empty("Loading…"));
 
@@ -804,11 +873,11 @@ function renderNotebookPanel() {
   var statusTag = nb.is_completed
     ? '<span class="tag ok">COMPLETED</span>'
     : (nb.is_current ? "" : '<span class="tag">OUT OF ORDER</span>');
-  return pn(esc(nb.track_title), "UNIT " + (nb.unit_index + 1) + "/" + nb.unit_count,
+  return pn(nb.track_title, "UNIT " + (nb.unit_index + 1) + "/" + nb.unit_count,
     '<div class="jpreview">' + ((nb.reward_preview || {}).total_xp != null ? (nb.reward_preview || {}).total_xp : "?") + ' XP on completion<div style="margin-top:4px">' + rewardItems + '</div></div>'
     + '<b style="display:block;margin-top:10px;font:700 18px var(--display);letter-spacing:.04em">' + esc(nb.unit_title) + ' ' + statusTag + '</b>'
     + field("notes", "NOTES") + field("reflection", "REFLECTION") + evidence
-    + '<div class="btns h" style="margin-top:12px"><button type="button" class="btn" id="nb-save"><span>SAVE NOTEBOOK</span></button><button type="button" class="btn main" id="nb-complete"><span>MARK UNIT COMPLETE</span></button><button type="button" class="btn" id="nb-close"><span>CLOSE</span></button></div>'
+    + '<div class="btns h" style="margin-top:12px"><button type="button" class="btn" id="nb-save"><span>SAVE NOTEBOOK</span></button><button type="button" class="btn main" id="nb-complete"><span>MARK UNIT COMPLETE</span></button><button type="button" class="btn" id="nb-close"><span>' + esc(closeLabel) + '</span></button></div>'
   );
 }
 
@@ -827,19 +896,8 @@ function capabilityConceptCounts(capId) {
   var started = concepts.filter(function (c) { return c.xp > 0 || c.status !== "Not Started"; }).length;
   return { started: started, total: concepts.length, concepts: concepts };
 }
-function renderConceptMapList() {
-  var caps = ((DATA.overview || {}).featured_capabilities || []).slice().sort(function (a, b) { return b.xp - a.xp; });
-  if (!caps.length) return empty("No capabilities tracked yet.");
-  return caps.map(function (c) {
-    var counts = capabilityConceptCounts(slugToCapId(c.slug));
-    return '<button type="button" class="cm-row" data-cm="' + esc(c.slug) + '">'
-      + '<div style="width:38px"><div class="ringp" style="--p:' + (c.coverage || 0) + '"><b>' + c.level + '</b></div></div>'
-      + '<div><b>' + esc(c.name) + '</b><small>' + counts.started + ' of ' + counts.total + ' concepts started</small></div>'
-      + '</button>';
-  }).join("");
-}
 /* ---------- skill page: full in-HUD tiered concept-map + capability info,
- * reached via #skill/<slug> from either the Concept Map list's rows (below)
+ * reached via #learn/concepts/<slug> from the Concept Map room's cards
  * or Overview's Signature Skills "OPEN SKILL PAGE" (see openSkill() above).
  * Replaces the old cramped tile-grid drill-down AND the standalone
  * /operator/capabilities/<slug> page as the actual destination - that route
@@ -848,11 +906,14 @@ function renderConceptMapList() {
  * nothing in the HUD links out to it anymore. ---------- */
 var skillState = { slug: null, data: null, loading: false, error: null };
 function backToCapabilities() {
-  learningState.view = "map"; learningState.mapCapability = null;
-  location.hash = "#learning";
+  location.hash = skillCameFrom || "#learn/concepts";
 }
+// A skill page opened from the Skill Tree goes back to the tree; from
+// anywhere else it goes back to the Concept Map list.
+var skillCameFrom = null, lastHash = null;
 function currentHashSlug() {
-  var part = (location.hash || "").slice(1).split("/")[1] || "";
+  var parts = (location.hash || "").slice(1).split("/");
+  var part = (parts[0] === "learn" ? parts[2] : parts[1]) || "";
   try { return decodeURIComponent(part); } catch (e) { return part; }
 }
 function loadSkill(slug) {
@@ -874,7 +935,7 @@ function loadSkill(slug) {
 }
 function renderSkillPage(slugRaw) {
   var slug = decodeURIComponent(slugRaw || "");
-  var backBtn = '<button type="button" class="cm-back" id="skl-back">&larr; ALL CAPABILITIES</button>';
+  var backBtn = '<button type="button" class="cm-back" id="skl-back">&larr; ' + (skillCameFrom ? "SKILL TREE" : "ALL CAPABILITIES") + '</button>';
   if (!slug) { setPage("g1", backBtn + empty("No capability specified.")); page.onclick = function (e) { if (e.target.closest("#skl-back")) backToCapabilities(); }; return; }
   if (skillState.slug !== slug) loadSkill(slug);
   if (skillState.slug !== slug || skillState.loading) {
@@ -888,7 +949,7 @@ function renderSkillPage(slugRaw) {
     return;
   }
   var cap = skillState.data;
-  $("crumb").innerHTML = "<a class=\"crumb-home\" href=\"/\">ZERO COMMAND</a> <b>/ LEARNING / " + esc(cap.name.toUpperCase()) + "</b>";
+  setCrumbExtra(cap.name.toUpperCase());
 
   var tierCols = (cap.tiers || []).map(function (tier) {
     var cards = (tier.concepts || []).map(function (c) {
@@ -913,16 +974,16 @@ function renderSkillPage(slugRaw) {
     + '<div class="pb" style="margin:6px 0"><i style="width:' + Math.round(cap.coverage || 0) + '%"></i></div>'
     + (chips ? '<div class="sec" style="margin-top:10px">RELATED</div><div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">' + chips + '</div>' : "")
     + '<div class="btns" style="margin-top:12px">'
-    + '<a class="btn" href="#tasks"><span>LOG HOURS</span></a>'
-    + '<a class="btn" href="#execution"><span>LOG PROJECT</span></a>'
-    + '<a class="btn" href="#challenges"><span>SET CHALLENGE</span></a>'
+    + '<a class="btn" href="#train/ops"><span>LOG HOURS</span></a>'
+    + '<a class="btn" href="#train/projects"><span>LOG PROJECT</span></a>'
+    + '<a class="btn" href="#progress/challenges"><span>SET CHALLENGE</span></a>'
     + '</div>';
 
   var tracks = cap.tracks || [];
   var tracksBody = tracks.length
-    ? '<div class="clist">' + tracks.map(function (t) {
-        return '<div class="c"><span>' + esc(t.title) + '</span><em>' + t.completed + '/' + t.total + ' · ' + t.percentage + '%</em><div class="pb"><i style="width:' + (t.percentage || 0) + '%"></i></div></div>';
-      }).join("") + '</div>'
+    ? '<div class="btns">' + tracks.map(function (t) {
+        return '<button type="button" class="row plain" data-track="' + esc(t.id) + '"><b>' + esc(t.title) + '</b><small>' + esc(t.provider || "") + ' · ' + t.completed + '/' + t.total + ' units · ' + fmt(t.xp) + ' XP</small><span class="r">' + t.percentage + '%</span></button>';
+      }).join("") + '</div><p class="note" style="margin-top:8px">Click a course to open it in the Library.</p>'
     : empty("No tracks linked to this capability yet.");
 
   setPage("g12",
@@ -930,86 +991,464 @@ function renderSkillPage(slugRaw) {
     + pn("CONCEPT MAP", "", mapBody)
     + pn("LEARNING TRACKS", tracks.length + " linked", tracksBody)
   );
-  page.onclick = function (e) { if (e.target.closest("#skl-back")) backToCapabilities(); };
+  page.onclick = function (e) {
+    if (e.target.closest("#skl-back")) { backToCapabilities(); return; }
+    var tr = e.target.closest("[data-track]");
+    if (tr) openTrackInLibrary(tr.dataset.track);
+  };
 }
 
-function renderLearning() {
+/* ---------- operator home: TODAY and the three wing doors ---------- */
+var WEEKDAY_KEYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+function todayKey() { return WEEKDAY_KEYS[new Date().getDay()]; }
+function trackIsDone(t) { return t.status === "Complete" || (t.unit_count > 0 && t.completed_count >= t.unit_count); }
+// The course to suggest next: the in-progress one with the most work in it.
+function pickContinueTrack() {
+  var tracks = (DATA.learning || {}).tracks || [];
+  var live = tracks.filter(function (t) { return !trackIsDone(t) && t.status !== "Backlog"; });
+  live.sort(function (a, b) { return (b.completed_count || 0) - (a.completed_count || 0); });
+  return live[0] || tracks[0] || null;
+}
+function todaysPlannerDay() {
+  var days = (DATA.tasks || {}).days || [];
+  return days.filter(function (d) { return d.key === todayKey(); })[0] || null;
+}
+// An active challenge if there is one, else the achievement milestone closest to unlocking.
+function nextGoal() {
+  var ch = DATA.challenges || {};
+  var g = (ch.active_goals || [])[0];
+  if (g) {
+    var pct = g.percentage != null ? g.percentage : (g.target_xp ? Math.round(((g.progress_xp || 0) / g.target_xp) * 100) : 0);
+    return { title: g.title || g.scope_label || "Active challenge", sub: "challenge · " + pct + "% of " + fmt(g.target_xp) + " XP", href: "#progress/challenges" };
+  }
+  var best = null;
+  ((DATA.achievements || {}).tracks || []).forEach(function (t) {
+    var m = (t.milestones || []).filter(function (x) { return !x.unlocked; })[0];
+    if (m && (!best || (m.progress_percentage || 0) > (best.m.progress_percentage || 0))) best = { t: t, m: m };
+  });
+  if (best) return { title: best.t.label + " to L" + best.m.level_threshold + ": " + best.m.title, sub: "next achievement · " + best.t.label + " is L" + (best.t.current_level || 0), href: "#progress/achievements" };
+  return { title: "Set a challenge", sub: "no goals running", href: "#progress/challenges" };
+}
+function milestoneCounts() {
+  var done = 0, total = 0;
+  ((DATA.achievements || {}).tracks || []).forEach(function (t) {
+    (t.milestones || []).forEach(function (m) { total++; if (m.unlocked) done++; });
+  });
+  return { done: done, total: total };
+}
+function trainXp() {
+  var hs = (DATA.analytics || {}).hub_summary || {};
+  return ["tasks", "execution", "flights", "fitness", "journal"].reduce(function (sum, k) { return sum + ((hs[k] || {}).xp || 0); }, 0);
+}
+function renderToday() {
+  var le = DATA.learning || {};
+  var t = pickContinueTrack(), day = todaysPlannerDay(), goal = nextGoal(), ms = milestoneCounts();
+  var rows = "";
+  if (t) rows += '<a class="t-learn" href="#learn/library" data-seltrack="' + esc(t.id) + '"><i></i><span><b>' + esc(t.title) + '</b><small>' + (t.completed_count || 0) + ' of ' + (t.unit_count || 0) + ' units · ' + esc(t.provider || "") + '</small></span><em>LEARN</em></a>';
+  if (day) rows += '<a class="t-train" href="#train/ops"><i></i><span><b>' + esc(day.focus || day.label) + '</b><small>' + esc(day.label) + "'s planner focus · log hours</small></span><em>TRAIN</em></a>";
+  rows += '<a class="t-progress" href="' + goal.href + '"><i></i><span><b>' + esc(goal.title) + '</b><small>' + esc(goal.sub) + '</small></span><em>PROGRESS</em></a>';
+  $("today").innerHTML = '<div class="t-head">TODAY</div>' + rows;
+  $("wingbtns").innerHTML =
+    '<a class="t-learn" href="#learn">LEARN<small>' + (le.track_count || 0) + ' courses · ' + (le.completed_units || 0) + '/' + (le.total_units || 0) + ' units</small></a>'
+    + '<a class="t-train" href="#train">TRAIN<small>5 rooms · ' + fmt(trainXp()) + ' XP logged</small></a>'
+    + '<a class="t-progress" href="#progress">PROGRESS<small>' + ms.done + ' of ' + ms.total + ' milestones</small></a>';
+}
+
+/* ---------- shared pieces for wing hubs and rooms (ML Lab pattern:
+ * a map panel on the left, numbered room cards on the right) ---------- */
+function roomHead(title, sub, right) {
+  return '<div class="room-head"><div><h1>' + esc(title) + '</h1>' + (sub ? '<p>' + esc(sub) + '</p>' : "") + '</div>' + (right || "") + '</div>';
+}
+function hstat(label, value, of) {
+  return '<div class="hstat"><span>' + esc(label) + '</span><b>' + value + (of != null ? ' <small>/ ' + of + '</small>' : "") + '</b></div>';
+}
+function rcStats(items) {
+  return '<div class="rc-stats" style="grid-template-columns:repeat(' + items.length + ',minmax(0,1fr))">'
+    + items.map(function (it) { return '<span><b>' + esc(String(it[0])) + '</b>' + esc(it[1]) + '</span>'; }).join("") + '</div>';
+}
+function pips(on, total) {
+  var s = "";
+  for (var i = 0; i < total; i++) s += '<i' + (i < on ? ' class="on"' : "") + '></i>';
+  return '<div class="pips">' + s + '</div>';
+}
+// o: { n, tag, title, desc, href, body, dashed, span }
+function roomCard(o) {
+  var inner = '<div class="rc-top"><span>' + o.n + '</span><em>' + esc(o.tag || "") + '</em></div>'
+    + '<div><b class="rc-t">' + esc(o.title) + '</b><p>' + esc(o.desc) + '</p></div>' + (o.body || "");
+  var cls = "rcard" + (o.dashed ? " dashed" : "") + (o.span ? " span2" : "");
+  return o.href
+    ? '<a class="' + cls + '" href="' + o.href + '">' + inner + '<span class="rc-open">Open room &rarr;</span></a>'
+    : '<div class="' + cls + '">' + inner + '</div>';
+}
+function flowStrip(steps) {
+  return '<div class="flow" aria-label="How XP flows"><em>FLOW</em>' + steps.map(function (s, i) { return (i ? "<em>&rarr;</em>" : "") + '<span>' + esc(s) + '</span>'; }).join("") + '</div>';
+}
+function ringArc(cx, cy, r, p) {
+  if (p <= 0) return "";
+  if (p >= 100) p = 99.9;
+  var a0 = -Math.PI / 2, a1 = a0 + Math.PI * 2 * p / 100;
+  return "M" + (cx + r * Math.cos(a0)).toFixed(1) + " " + (cy + r * Math.sin(a0)).toFixed(1) + " A" + r + " " + r + " 0 " + (p > 50 ? 1 : 0) + " 1 " + (cx + r * Math.cos(a1)).toFixed(1) + " " + (cy + r * Math.sin(a1)).toFixed(1);
+}
+
+/* ---------- LEARN hub ---------- */
+function knowledgeRings(groups, centerValue, centerLabel) {
+  var gs = groups.slice().sort(function (a, b) { return (b.total_units || 0) - (a.total_units || 0); }).slice(0, 6);
+  var shades = ["#70ffb4", "#4fd99a", "#35b07c", "#2c9a6b", "#24835c", "#1d6e4e"];
+  var s = '<g fill="none" stroke-width="13" stroke-linecap="round">', labels = "";
+  gs.forEach(function (g, i) {
+    var r = 190 - i * 30, pct = g.percentage || 0;
+    s += '<circle cx="220" cy="220" r="' + r + '" stroke="rgba(112,255,180,.1)"/>';
+    var d = ringArc(220, 220, r, pct);
+    if (d) s += '<path d="' + d + '" stroke="' + (pct < 5 ? "#ffcf5c" : shades[i]) + '"/>';
+    labels += '<text x="206" y="' + (224 - r) + '">' + esc(String(g.domain || "").toUpperCase()) + " " + Math.round(pct) + '%</text>';
+  });
+  s += '</g><g font-family="IBM Plex Mono, monospace" font-size="12" font-weight="600" letter-spacing="1.2" fill="#cfe9dc" text-anchor="end">' + labels + '</g>';
+  var aria = gs.map(function (g) { return g.domain + " " + g.completed_units + " of " + g.total_units; }).join(", ");
+  return '<svg class="kmap" viewBox="0 0 440 440" role="img" aria-label="Units done per domain: ' + esc(aria) + '">' + s
+    + '<circle cx="220" cy="220" r="44" fill="#70ffb4"/><text x="220" y="222" text-anchor="middle" font-family="Chakra Petch, sans-serif" font-size="30" font-weight="700" fill="#08110d">' + esc(String(centerValue)) + '</text>'
+    + '<text x="220" y="242" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600" fill="#0e3a26" letter-spacing="2">' + esc(centerLabel) + '</text></svg>';
+}
+function allCapabilityCounts() {
+  var caps = ((DATA.overview || {}).featured_capabilities || []).slice().sort(function (a, b) { return b.xp - a.xp; });
+  return caps.map(function (c) { return { cap: c, counts: capabilityConceptCounts(slugToCapId(c.slug)) }; });
+}
+function renderLearnHub() {
   var le = DATA.learning;
-  if (!le) { setPage("g1", pn("LEARNING", "", empty(DATA.learning_error || "Learning data unavailable."))); return; }
+  if (!le) { setPage("g1", pn("LEARN", "", empty(DATA.learning_error || "Learning data unavailable."))); return; }
+  loadNotebookIndex();
+  var groups = le.library_groups || [], tracks = le.tracks || [];
+  var t = pickContinueTrack();
+  var right = '<div class="hstats">' + hstat("UNITS DONE", fmt(le.completed_units || 0), fmt(le.total_units || 0)) + hstat("LEARNING XP", fmt(le.total_track_xp || 0))
+    + (t ? '<a class="hcta" href="#learn/library" data-seltrack="' + esc(t.id) + '"><span>CONTINUE</span><b>' + esc(t.title) + '</b></a>' : "") + '</div>';
+  var weakest = groups.filter(function (g) { return g.total_units > 0; }).sort(function (a, b) { return a.percentage - b.percentage; })[0];
+  var map = '<section class="hub-map" aria-label="Knowledge map"><div class="hm-head"><span>KNOWLEDGE MAP</span><span>units done per domain</span></div>'
+    + (groups.length ? knowledgeRings(groups, fmt(le.completed_units || 0), "UNITS") : empty("No courses yet."))
+    + (weakest ? '<div class="hm-foot"><div><small>WEAKEST DOMAIN</small><b>' + esc(weakest.domain) + ' · ' + weakest.completed_units + ' of ' + weakest.total_units + '</b></div><a href="#learn/library">open &rarr;</a></div>' : "")
+    + '</section>';
 
-  var groups = (le.library_groups || []).map(function (g, gi) {
-    var cats = (g.categories || []).map(function (cat) {
-      var rows = (cat.tracks || []).map(function (t) {
-        var units = t.units || [];
-        var chips = units.map(function (u) {
-          var cls = "lib-unit-chip" + (u.completed ? " done" : "") + (u.is_current ? " current" : "");
-          var label = u.title || u.id || "Unit";
-          return '<button type="button" class="' + cls + '" data-nb="' + esc(t.id) + '" data-unit="' + esc(u.id || "") + '" title="' + esc(label) + '">' + esc(label) + '</button>';
-        }).join("");
-        var unitPicker = units.length
-          ? '<div class="lib-unit-note">Any order - open any unit below. Out-of-order work still earns full XP.</div><div class="lib-unit-grid">' + chips + '</div>'
-          : "";
-        return '<details class="lib-track-wrap"><summary class="lib-track"><div><b>' + esc(t.title || "") + '</b><small>' + esc((t.provider || "").toUpperCase()) + ' · ' + esc(t.status || "") + '</small></div>'
-          + '<span class="r">' + (t.percentage || 0) + '%</span>'
-          + (t.current_unit ? '<button type="button" class="btn" data-nb="' + esc(t.id) + '"><span>CONTINUE</span></button>' : '<span class="tag ok">DONE</span>')
-          + '</summary>' + unitPicker + '</details>';
-      }).join("");
-      return '<div class="lib-cat"><h4>' + esc(cat.name) + '</h4>' + rows + '</div>';
+  var inProgress = tracks.filter(function (x) { return !trackIsDone(x) && x.status !== "Backlog"; }).length;
+  var synced = tracks.filter(trackIsSynced).length;
+  var caps = allCapabilityCounts();
+  var conceptTotal = caps.reduce(function (s, c) { return s + c.counts.total; }, 0);
+  var bestCov = caps.slice().sort(function (a, b) { return (b.cap.coverage || 0) - (a.cap.coverage || 0); })[0];
+  var topCap = caps[0];
+  var chips = caps.slice(0, 4).map(function (c, i) { return '<span' + (i < 2 ? ' class="on"' : "") + '>' + esc(c.cap.name.toUpperCase()) + ' L' + c.cap.level + '</span>'; }).join("")
+    + (caps.length > 4 ? '<span class="more">+' + (caps.length - 4) + '</span>' : "");
+  var nbi = learningState.nbIndex;
+  var cards = roomCard({ n: "01", tag: inProgress + " IN PROGRESS", title: "Library", desc: "Courses by domain, units in any order", href: "#learn/library",
+      body: pips(Math.min(5, Math.round((le.overall_percentage || 0) / 20)), 5) + rcStats([[tracks.length, "courses"], [fmt(le.completed_units || 0), "units done"], [synced, "synced from providers"]]) })
+    + roomCard({ n: "02", tag: caps.length + " CAPABILITIES", title: "Concept Map", desc: "Capabilities, each opening its tiered skill page", href: "#learn/concepts",
+      body: '<div class="chiprow">' + chips + '</div>' + rcStats([[conceptTotal, "concepts"], [bestCov ? Math.round(bestCov.cap.coverage || 0) + "%" : "0%", "best coverage" + (bestCov ? " (" + bestCov.cap.name + ")" : "")], [topCap ? fmt(topCap.cap.xp) : 0, (topCap ? topCap.cap.name : "top") + " XP"]]) })
+    + roomCard({ n: "03", tag: "ACROSS ALL COURSES", title: "Notebook", desc: "Every note, reflection and piece of evidence in one place", href: "#learn/notebook",
+      body: nbi && !nbi.error ? rcStats([[nbi.units_with_notes || 0, "units with notes"], [nbi.reflections || 0, "reflections"], [nbi.evidence_sets || 0, "evidence sets"]]) + '<p>Shows what each unit still needs before it can complete</p>' : '<p>Loading…</p>' })
+    + roomCard({ n: "04", tag: "ADMIN", title: "Import & Sync", desc: "Bring a course in or pull progress from a provider", dashed: true,
+      body: '<div class="rc-btns"><a href="#learn/import">IMPORT COURSE</a><a href="#learn/import">SNAPSHOT</a><a href="#learn/import">BOOT.DEV</a></div>' });
+  setPage("custom hubp", roomHead("Learn", "Courses earn the XP. Concepts show where it landed.", right)
+    + '<div class="hub-grid">' + map + '<section class="rcards" aria-label="Rooms">' + cards + '</section></div>'
+    + flowStrip(["course", "unit + evidence", "concepts", "capability XP", "attribute"]));
+}
+
+/* ---------- LEARN / Library: courses by domain + the selected course ---------- */
+var libFilter = "all";
+function trackIsSynced(t) { return !(t.units || []).length || /boot\.dev/i.test(t.provider || ""); }
+function libMatches(t) {
+  if (libFilter === "progress") return !trackIsDone(t) && t.status !== "Backlog";
+  if (libFilter === "backlog") return t.status === "Backlog";
+  if (libFilter === "synced") return trackIsSynced(t);
+  if (libFilter === "done") return trackIsDone(t);
+  return true;
+}
+function findTrack(id) { return ((DATA.learning || {}).tracks || []).filter(function (t) { return t.id === id; })[0] || null; }
+// "Section 1: Intro - Navigation tools" -> ["Section 1: Intro", "Navigation tools"]
+function unitSection(title) {
+  var s = String(title || ""), i = s.indexOf(" - ");
+  return i > 0 ? [s.slice(0, i).trim(), s.slice(i + 3).trim()] : [null, s];
+}
+function skillSlugFor(t) { return ((DATA.overview || {}).capability_names || {})[t.skill] || null; }
+function libRow(t, selId) {
+  var done = trackIsDone(t), noUnits = !(t.units || []).length, cu = t.current_unit, sel = t.id === selId;
+  var sub = esc((t.provider || "").toUpperCase()) + " · " + (done ? "complete" : t.status === "Backlog" ? "backlog"
+    : noUnits ? "lessons on " + esc(t.provider || "the provider") + ", progress syncs in" : cu ? "next: " + esc(unitSection(cu.title)[1]) : esc(t.status || ""));
+  var action;
+  if (sel) action = '<span class="lib-selected">SELECTED</span>';
+  else if (done) action = '<span class="tag ok">DONE</span>';
+  else if (noUnits && t.source_url) action = '<a class="btn" href="' + esc(t.source_url) + '" target="_blank" rel="noopener"><span>OPEN ' + esc((t.provider || "COURSE").toUpperCase()) + '</span></a>';
+  else if (t.status === "Backlog") action = '<span class="tag">BACKLOG</span>';
+  else if (cu) action = '<button type="button" class="btn" data-nb="' + esc(t.id) + '" data-unit="' + esc(cu.id || "") + '"><span>' + (t.completed_count ? "CONTINUE" : "START") + '</span></button>';
+  else action = "";
+  return '<div class="lib-row' + (sel ? " sel" : "") + (t.status === "Backlog" ? " dim" : "") + '" data-track-row="' + esc(t.id) + '">'
+    + '<button type="button" class="lib-title" data-sel="' + esc(t.id) + '"><b>' + esc(t.title) + '</b><small>' + sub + '</small></button>'
+    + '<div class="lib-prog"><small>' + (t.completed_count || 0) + ' / ' + (t.unit_count || 0) + '</small>' + pb(t.percentage) + '</div>'
+    + '<div class="lib-act">' + action + '</div></div>';
+}
+function courseDetail(t) {
+  if (!t) return '<div class="cdetail">' + empty("No courses yet. Import one in Import & Sync.") + '</div>';
+  var done = trackIsDone(t), units = t.units || [], cu = t.current_unit, rp = t.reward_preview || {};
+  var path = String(t.knowledge_path || "").split(">").map(function (s) { return s.trim(); }).filter(Boolean);
+  var where = path.length > 2 ? path[1] + " / " + path[path.length - 1] : path.slice(1).join(" / ");
+  var html = '<div class="cd-head"><div><div class="cd-path">' + esc(String(t.provider || "").toUpperCase()) + (where ? " · " + esc(where.toUpperCase()) : "") + '</div><h2>' + esc(t.title) + '</h2></div>'
+    + '<div class="cd-ring"><div class="ringp" style="--p:' + (t.percentage || 0) + '"><b style="font-size:12px">' + Math.round(t.percentage || 0) + '%</b></div></div></div>'
+    + rcStats([[(t.completed_count || 0) + " / " + (t.unit_count || 0), "units"], [fmt(t.total_xp || 0), "XP earned"], [rp.total_xp != null && !done ? rp.total_xp : "-", "XP next unit"]]);
+  if (done) {
+    html += '<div class="cd-next"><div><small>COMPLETE</small><b>Every unit is done</b></div></div>';
+  } else if (!units.length) {
+    html += '<div class="cd-next"><div><small>SYNCED COURSE</small><b>Lessons live on ' + esc(t.provider || "the provider's site") + '</b><p>Progress syncs in from there: ' + (t.completed_count || 0) + ' of ' + (t.unit_count || 0) + ' done.</p></div>'
+      + (t.source_url ? '<a class="btn main" href="' + esc(t.source_url) + '" target="_blank" rel="noopener"><span>OPEN ' + esc(String(t.provider || "").toUpperCase()) + '</span></a>' : "") + '</div>';
+  } else if (cu) {
+    var feeds = (rp.items || []).map(function (i) { return i.name; }).join(", ");
+    var needs = ((t.evidence || {}).items || []).map(function (i) { return (i.passed ? "✓ " : "") + i.name; }).join(", ");
+    html += '<div class="cd-next"><div><small>NEXT UNIT</small><b>' + esc(unitSection(cu.title)[1]) + '</b><p>' + (feeds ? "feeds " + esc(feeds) : "") + (needs ? (feeds ? " · " : "") + "needs " + esc(needs) : "") + '</p></div>'
+      + '<button type="button" class="btn main" data-nb="' + esc(t.id) + '" data-unit="' + esc(cu.id || "") + '"><span>OPEN NOTEBOOK</span></button></div>';
+  }
+  if (units.length) {
+    var secs = [], byName = {};
+    units.forEach(function (u) {
+      var p = unitSection(u.title), name = p[0] || "Units";
+      if (!byName[name]) { byName[name] = { name: name, items: [] }; secs.push(byName[name]); }
+      byName[name].items.push({ u: u, label: p[1] || u.id });
+    });
+    html += secs.map(function (sec, si) {
+      var doneN = sec.items.filter(function (x) { return x.u.completed; }).length;
+      var open = secs.length === 1 || sec.items.some(function (x) { return x.u.is_current; }) || (si === 0 && !cu);
+      return '<details class="cd-sec"' + (open ? " open" : "") + '><summary><span>' + esc(sec.name.toUpperCase()) + '</span><em>' + doneN + ' / ' + sec.items.length + '</em></summary><div class="lib-unit-grid">'
+        + sec.items.map(function (x) {
+          return '<button type="button" class="lib-unit-chip' + (x.u.completed ? " done" : "") + (x.u.is_current ? " current" : "") + '" data-nb="' + esc(t.id) + '" data-unit="' + esc(x.u.id || "") + '" title="' + esc(x.u.title || "") + '">' + esc(x.label) + '</button>';
+        }).join("") + '</div></details>';
     }).join("");
-    return '<details class="lib-stat"' + (gi === 0 ? " open" : "") + '><summary><span>' + esc(g.stat) + ' · ' + esc(g.domain) + '</span><small>' + (g.completed_units || 0) + '/' + (g.total_units || 0) + ' units · ' + (g.percentage || 0) + '%</small></summary>' + cats + '</details>';
-  }).join("") || empty("No courses tracked yet.");
-
-  var progress = '<div class="two"><div class="kv"><span>Operator level</span><b>' + (le.operator_level || 0) + '</b></div><div class="kv"><span>XP to next</span><b>' + fmt(le.operator_xp_to_next || 0) + '</b></div></div>'
-    + '<div class="pb" style="margin-top:6px"><i style="width:' + (le.operator_level_progress || 0) + '%"></i></div>'
-    + '<div class="two" style="margin-top:10px"><div class="kv"><span>Active tracks</span><b>' + (le.track_count || 0) + '</b></div><div class="kv"><span>Units</span><b>' + (le.completed_units || 0) + '/' + (le.total_units || 0) + '</b></div></div>'
-    + '<div class="kv" style="margin-top:6px"><span>Track XP</span><b>' + fmt(le.total_track_xp || 0) + '</b></div>'
-    + ((le.track_errors || []).length ? '<p class="note" style="margin-top:8px;color:var(--bad)">' + (le.track_errors || []).length + ' track(s) skipped - see server log.</p>' : "");
-
-  // Collapsed-by-default <details> rows, same idiom as the Courses tab's
-  // own per-track unit picker (.lib-track-wrap) - three compact summary
-  // rows instead of three always-expanded forms eating panel space.
-  var tools = '<details class="lib-stat"><summary><span>IMPORT COURSE</span></summary>'
-    + '<form method="post" action="/operator/learning/import" class="two" style="align-items:end;padding:10px">'
-    + '<label class="f" style="grid-column:1/-1">MANIFEST OR RESOURCE PATH<input type="text" name="manifest_path" placeholder="learning/resources/udemy/course_name" required></label>'
-    + '<button type="submit" class="btn" style="grid-column:1/-1"><span>IMPORT</span></button></form></details>'
-    + '<details class="lib-stat"><summary><span>PROGRESS SNAPSHOT</span></summary>'
-    + '<form method="post" action="/operator/learning/provider-progress" style="padding:10px">'
-    + '<label class="f">SNAPSHOT PATH<input type="text" name="snapshot_path" placeholder="learning/resources/youtube/course_name/progress_snapshot.json" required></label>'
-    + '<label style="display:flex;gap:6px;align-items:center;margin-top:8px;font:500 11px var(--mono);color:var(--muted)"><input type="checkbox" name="dry_run" style="width:auto" checked> Dry run (preview only)</label>'
-    + '<button type="submit" class="btn" style="margin-top:8px"><span>SYNCHRONISE</span></button></form></details>'
-    + '<details class="lib-stat"><summary><span>BOOT.DEV</span></summary>'
-    + '<form method="post" action="/operator/learning/providers/bootdev/reconcile" style="padding:10px"><button type="submit" class="btn"><span>RECONCILE BOOT.DEV</span></button></form></details>';
-
-  var libTabs = '<div class="btns h" style="margin-bottom:10px">'
-    + '<button type="button" class="btn' + (learningState.view === "map" ? "" : " main") + '" id="lib-tab-courses"><span>COURSES</span></button>'
-    + '<button type="button" class="btn' + (learningState.view === "map" ? " main" : "") + '" id="lib-tab-map"><span>CONCEPT MAP</span></button>'
-    + '</div>';
-  var libraryBody = learningState.view === "map" ? renderConceptMapList() : groups;
-
-  setPage("g21",
-    pn("LEARNING LIBRARY", (le.track_count || 0) + " tracked", libTabs + libraryBody)
-    + (learningState.openTrack ? renderNotebookPanel() : pn("PROGRESS", "", progress))
-    + pn("TOOLS", "", tools)
-  );
-
+    html += '<p class="note">Open any unit, in any order. Out-of-order work still earns full XP.</p>';
+  }
+  var slug = skillSlugFor(t);
+  if (slug) html += '<div class="cd-foot"><span>Feeds ' + esc(t.skill) + '</span><a href="#learn/concepts/' + esc(slug) + '">' + esc(t.skill) + ' skill page &rarr;</a></div>';
+  return '<div class="cdetail">' + html + '</div>';
+}
+function notebookUnsaved() { return !!page.querySelector(".nb-status:not(.saved)"); }
+function renderLibrary() {
+  var le = DATA.learning;
+  if (!le) { setPage("g1", pn("LIBRARY", "", empty(DATA.learning_error || "Learning data unavailable."))); return; }
+  var tracks = le.tracks || [];
+  var sel = findTrack(learningState.selTrack) || pickContinueTrack();
+  if (sel) learningState.selTrack = sel.id;
+  var n = function (f) { var keep = libFilter; libFilter = f; var c = tracks.filter(libMatches).length; libFilter = keep; return c; };
+  var filters = '<div class="lib-filters" role="group" aria-label="Filter courses">'
+    + [["all", "ALL"], ["progress", "IN PROGRESS"], ["backlog", "BACKLOG"], ["synced", "SYNCED"], ["done", "DONE"]].filter(function (f) { return f[0] === "all" || n(f[0]) > 0; }).map(function (f) {
+      return '<button type="button" data-libf="' + f[0] + '"' + (libFilter === f[0] ? ' class="on"' : "") + '>' + f[1] + ' ' + n(f[0]) + '</button>';
+    }).join("") + '</div>';
+  var list = (le.library_groups || []).map(function (g) {
+    var rows = [];
+    (g.categories || []).forEach(function (c) { (c.tracks || []).forEach(function (t) { if (libMatches(t)) rows.push(t); }); });
+    if (!rows.length) return "";
+    var hasSel = sel && rows.some(function (t) { return t.id === sel.id; });
+    return '<div class="lib-dom' + (hasSel ? " has-sel" : "") + '"><div class="lib-dom-head"><span>' + esc(String(g.domain || "").toUpperCase()) + '</span><em>' + g.completed_units + ' / ' + g.total_units + ' · ' + Math.round(g.percentage || 0) + '%</em></div>'
+      + rows.map(function (t) { return libRow(t, sel ? sel.id : null); }).join("") + '</div>';
+  }).join("") || empty("No courses match this filter.");
+  var side = learningState.openTrack ? renderNotebookPanel("BACK TO COURSE") : courseDetail(sel);
+  setPage("custom", roomHead("Library", tracks.length + " courses across " + (le.library_groups || []).length + " domains. Open any unit, in any order.", filters)
+    + '<div class="lib2"><section class="lib-list" aria-label="Courses">' + list + '</section><section class="lib-side" aria-label="Selected course">' + side + '</section></div>');
   page.onclick = function (e) {
-    var tabCourses = e.target.closest("#lib-tab-courses");
-    if (tabCourses) { learningState.view = "courses"; learningState.mapCapability = null; renderLearning(); return; }
-    var tabMap = e.target.closest("#lib-tab-map");
-    if (tabMap) { learningState.view = "map"; learningState.mapCapability = null; renderLearning(); return; }
-    var cmRow = e.target.closest("[data-cm]");
-    if (cmRow) { location.hash = "#skill/" + encodeURIComponent(cmRow.dataset.cm); return; }
+    var f = e.target.closest("[data-libf]");
+    if (f) { libFilter = f.dataset.libf; renderLibrary(); return; }
     var nb = e.target.closest("[data-nb]");
-    // preventDefault, not just a plain openNotebook() call: these buttons
-    // sit inside a <summary> (the per-track row doubles as the unit-grid's
-    // expand/collapse toggle) so a click would otherwise also flip the
-    // <details> open/closed - stopping it here keeps opening a notebook
-    // from randomly collapsing the chapter list it was just clicked from.
-    if (nb) { e.preventDefault(); openNotebook(nb.dataset.nb, nb.dataset.unit || null); }
+    if (nb) { e.preventDefault(); openNotebook(nb.dataset.nb, nb.dataset.unit || null); return; }
+    var s = e.target.closest("[data-sel]");
+    if (s) {
+      if (learningState.openTrack && notebookUnsaved()) { toast("Save or close the notebook first"); return; }
+      if (learningState.openTrack) closeNotebookState();
+      learningState.selTrack = s.dataset.sel; renderLibrary(); return;
+    }
   };
   var closeBtn = $("nb-close");
   if (closeBtn) closeBtn.onclick = closeNotebook;
   if (learningState.openTrack && learningState.nb) wireNotebookFields();
+  if (learningState.flashTrack) {
+    var row = page.querySelector('[data-track-row="' + learningState.flashTrack.replace(/"/g, "") + '"]');
+    if (row) { if (row.scrollIntoView) row.scrollIntoView({ block: "center" }); row.classList.add("flash"); }
+    learningState.flashTrack = null;
+  }
+}
+// Opens the Library on one course (from a skill page or the home screen).
+function openTrackInLibrary(trackId) {
+  learningState.selTrack = trackId; learningState.flashTrack = trackId;
+  if (learningState.openTrack) closeNotebookState();
+  if (location.hash === "#learn/library") renderLibrary(); else location.hash = "#learn/library";
+}
+// Re-render whichever LEARN room the notebook lives in right now.
+function rerenderLearn() {
+  if (RT.wing === "learn" && RT.room === "notebook") renderNotebookRoom();
+  else if (RT.wing === "learn" && RT.room === "library") renderLibrary();
+}
+
+/* ---------- LEARN / Concept Map: every capability, then its skill page ---------- */
+function renderConceptRoom() {
+  var all = allCapabilityCounts();
+  if (!all.length) { setPage("custom", roomHead("Concept Map", "") + empty("No capabilities tracked yet.")); return; }
+  var card = function (x) {
+    var c = x.cap, k = x.counts;
+    return '<a class="cap-card' + (k.total ? "" : " dim") + '" href="#learn/concepts/' + esc(c.slug) + '"><div class="ringp" style="--p:' + (c.coverage || 0) + '"><b>' + c.level + '</b></div>'
+      + '<div><b>' + esc(c.name) + '</b><small>' + (k.total ? k.started + ' of ' + k.total + ' concepts started' : 'no concept map yet') + '</small>'
+      + pb(c.coverage) + '<small>' + Math.round(c.coverage || 0) + '% coverage · ' + fmt(c.xp) + ' XP</small></div></a>';
+  };
+  var mapped = all.filter(function (x) { return x.counts.total; }), unmapped = all.filter(function (x) { return !x.counts.total; });
+  setPage("custom", roomHead("Concept Map", all.length + " capabilities. Open one to see its concepts in tiers.")
+    + '<div class="cap-grid">' + mapped.map(card).join("") + '</div>'
+    + (unmapped.length ? '<div class="sec" style="margin:18px 0 10px">NO CONCEPT MAP YET</div><div class="cap-grid">' + unmapped.map(card).join("") + '</div>' : ""));
+}
+
+/* ---------- LEARN / Notebook: units with notebook work, across courses ---------- */
+var nbFilter = "all";
+function loadNotebookIndex(force) {
+  if (learningState.nbIndexLoading || (learningState.nbIndex && !force)) return;
+  learningState.nbIndexLoading = true;
+  fetch("/operator/learning/notebook-index")
+    .then(function (r) { return r.json(); })
+    .then(function (d) { learningState.nbIndex = d; })
+    .catch(function () { learningState.nbIndex = { units: [], error: "Couldn't load the notebook list." }; })
+    .then(function () {
+      learningState.nbIndexLoading = false;
+      // never re-render over an open editor (it would wipe what's being typed)
+      if (RT.wing === "learn" && !learningState.openTrack && (RT.room === "notebook" || !RT.room)) {
+        if (RT.room === "notebook") renderNotebookRoom(); else renderLearnHub();
+      }
+    });
+}
+function nbUnitStatus(u) {
+  if (u.completed) return ["COMPLETED", "ok", "done"];
+  if (u.required_count && u.passed_count === u.required_count) return ["READY TO COMPLETE", "ready", "ready"];
+  return ["NEEDS " + (u.required_count - u.passed_count), "", "work"];
+}
+function renderNotebookRoom() {
+  loadNotebookIndex();
+  var idx = learningState.nbIndex;
+  var units = (idx && idx.units) || [];
+  var counts = { all: units.length, ready: 0, work: 0, done: 0 };
+  units.forEach(function (u) { counts[nbUnitStatus(u)[2]]++; });
+  var filters = '<div class="lib-filters" role="group" aria-label="Filter units">' + [["all", "ALL"], ["ready", "READY TO COMPLETE"], ["work", "NEEDS WORK"], ["done", "COMPLETED"]].map(function (f) {
+    return '<button type="button" data-nbf="' + f[0] + '"' + (nbFilter === f[0] ? ' class="on"' : "") + '>' + f[1] + ' ' + counts[f[0]] + '</button>';
+  }).join("") + '</div>';
+  var stats = idx && !idx.error ? '<div class="hstats">' + hstat("UNITS WITH NOTES", idx.units_with_notes || 0) + hstat("REFLECTIONS", idx.reflections || 0) + hstat("EVIDENCE SETS", idx.evidence_sets || 0) + '</div>' : "";
+  var list;
+  if (!idx) list = empty("Loading…");
+  else if (idx.error) list = empty(idx.error);
+  else {
+    list = units.filter(function (u) { return nbFilter === "all" || nbUnitStatus(u)[2] === nbFilter; }).map(function (u) {
+      var st = nbUnitStatus(u), sel = learningState.openTrack === u.track_id && learningState.nb && learningState.nb.unit_id === u.unit_id;
+      return '<button type="button" class="nbi' + (sel ? " sel" : "") + '" data-nb="' + esc(u.track_id) + '" data-unit="' + esc(u.unit_id) + '"><b>' + esc(unitSection(u.unit_title)[1]) + '</b><span class="tag ' + st[1] + '">' + st[0] + '</span><small>' + esc(u.track_title) + (u.is_current ? " · next up" : "") + '</small>'
+        + '<span class="nbi-checks">' + u.checks.map(function (c) { return '<i class="' + (c.passed ? "ok" : "") + '">' + (c.passed ? "✓ " : "") + esc(c.name) + '</i>'; }).join("") + '</span></button>';
+    }).join("") || empty("Nothing here for this filter.");
+  }
+  var side = learningState.openTrack ? renderNotebookPanel("CLOSE") : '<div class="cdetail">' + empty("Pick a unit to open its notebook. Units show up here once they have notes or evidence, or are next up in a course.") + '</div>';
+  setPage("custom", roomHead("Notebook", "Notes, reflections and evidence from every course. Each unit shows what it still needs.", stats)
+    + filters + '<div class="nb2"><section class="nb-list" aria-label="Units">' + list + '</section><section class="nb-side" aria-label="Notebook">' + side + '</section></div>');
+  page.onclick = function (e) {
+    var f = e.target.closest("[data-nbf]");
+    if (f) { nbFilter = f.dataset.nbf; renderNotebookRoom(); return; }
+    var nb = e.target.closest("[data-nb]");
+    if (nb) {
+      if (learningState.openTrack && notebookUnsaved()) { toast("Save or close the notebook first"); return; }
+      openNotebook(nb.dataset.nb, nb.dataset.unit || null);
+    }
+  };
+  var closeBtn = $("nb-close");
+  if (closeBtn) closeBtn.onclick = closeNotebook;
+  if (learningState.openTrack && learningState.nb) wireNotebookFields();
+}
+
+/* ---------- LEARN / Import & Sync: the admin forms, with their last result ---------- */
+function renderImportRoom() {
+  var out = learningState.lastOutput;
+  var cards = pn("IMPORT COURSE", "", '<p class="note">A course manifest, or a resource folder with one in it.</p><form method="post" action="/operator/learning/import" style="display:grid;gap:10px">'
+      + '<label class="f">MANIFEST OR RESOURCE PATH<input type="text" name="manifest_path" placeholder="learning/resources/udemy/course_name" required></label>'
+      + '<button type="submit" class="btn main"><span>IMPORT</span></button></form>')
+    + pn("PROGRESS SNAPSHOT", "", '<p class="note">Bring in progress saved from a provider page.</p><form method="post" action="/operator/learning/provider-progress" style="display:grid;gap:10px">'
+      + '<label class="f">SNAPSHOT PATH<input type="text" name="snapshot_path" placeholder="learning/resources/youtube/course_name/progress_snapshot.json" required></label>'
+      + '<label style="display:flex;gap:6px;align-items:center;font:500 11px var(--mono);color:var(--muted)"><input type="checkbox" name="dry_run" style="width:auto" checked> Dry run (preview only)</label>'
+      + '<button type="submit" class="btn main"><span>SYNCHRONISE</span></button></form>')
+    + pn("BOOT.DEV", "", '<p class="note">Re-count Boot.dev lessons from history. Never awards XP twice.</p><form method="post" action="/operator/learning/providers/bootdev/reconcile"><button type="submit" class="btn main"><span>RECONCILE BOOT.DEV</span></button></form>');
+  setPage("custom", roomHead("Import & Sync", "Bring a course in, or pull progress from a provider.")
+    + '<div class="imp-grid">' + cards + '</div>'
+    + '<div style="margin-top:14px">' + pn("LAST RESULT", "", out ? '<pre class="imp-out">' + esc(out) + '</pre>' : empty("Results from the forms above show here.")) + '</div>');
+}
+
+/* ---------- TRAIN hub: the week's planner, XP by room, five rooms ---------- */
+function renderTrainHub() {
+  var tk = DATA.tasks || {}, ex = DATA.execution || {}, fl = DATA.flights || {}, ft = DATA.fitness || {};
+  var hs = (DATA.analytics || {}).hub_summary || {};
+  var day = todaysPlannerDay();
+  var right = '<div class="hstats">' + hstat("XP LOGGED HERE", fmt(trainXp())) + hstat("GYM STREAK", (ft.current_streak || 0) + ' <small>days</small>')
+    + (day ? '<a class="hcta" href="#train/ops"><span>LOG NOW · ' + esc(String(day.label || "").toUpperCase()) + '</span><b>' + esc(day.focus || "") + '</b></a>' : "") + '</div>';
+  var week = (tk.days || []).map(function (d) {
+    return '<div' + (d.key === todayKey() ? ' class="now"' : "") + '><b>' + esc(String(d.label || "").toUpperCase()) + '</b><span>' + esc(d.focus || "") + '</span></div>';
+  }).join("") || empty("No planner days configured.");
+  var byRoom = [["Gym", "fitness"], ["Journal", "journal"], ["Daily Ops", "tasks"], ["Projects", "execution"], ["Flight Deck", "flights"]]
+    .map(function (r) { return [r[0], (hs[r[1]] || {}).xp || 0]; }).sort(function (a, b) { return b[1] - a[1]; });
+  var maxXp = Math.max(1, byRoom[0] ? byRoom[0][1] : 1);
+  var bars = byRoom.map(function (r) { return '<div><span>' + r[0] + '</span><i><u style="width:' + Math.round(r[1] / maxXp * 100) + '%"></u></i><em>' + fmt(r[1]) + '</em></div>'; }).join("");
+  var map = '<section class="hub-map" aria-label="This week"><div class="hm-head"><span>THIS WEEK</span><span>planner focus</span></div><div class="weekl">' + week + '</div>'
+    + '<div class="hm-head" style="margin-top:6px"><span>XP BY ROOM, ALL TIME</span></div><div class="hbars">' + bars + '</div></section>';
+
+  var flights = (fl.summary || {}).total || 0;
+  var aircraft = ((fl.aircraft || {}).real || []).length + ((fl.aircraft || {}).simulated || []).length;
+  var waiting = ["real", "simulated"].reduce(function (s, k) { return s + ((fl.platforms || {})[k] || []).reduce(function (a, p) { return a + (p.clips_waiting || 0); }, 0); }, 0);
+  var scopes = Object.keys(ex.xp_by_scope || {}).map(function (k) { return ex.xp_by_scope[k]; }).sort(function (a, b) { return a - b; });
+  var habits = (ft.habits || []).slice(0, 6).map(function (h) { return ["L" + (h.level || 0), String(h.label || "").toLowerCase()]; });
+  var routine = ft.todays_routine_day || null;
+  var cards = roomCard({ n: "01", tag: (fl.hourly_xp_rate || 20) + " XP / HOUR", title: "Daily Ops", desc: "Planner sessions, hours on a capability", href: "#train/ops",
+      body: rcStats([[(hs.tasks || {}).count || 0, "sessions"], [fmt((hs.tasks || {}).xp || 0), "XP"]]) })
+    + roomCard({ n: "02", tag: scopes.length ? scopes.join(" / ") + " XP" : "BY SCOPE", title: "Projects", desc: "Builds and experiments, by scope", href: "#train/projects",
+      body: rcStats([[(ex.records || []).length, "logged"], [fmt((hs.execution || {}).xp || 0), "XP"]]) })
+    + roomCard({ n: "03", tag: waiting ? waiting + " CLIP" + (waiting === 1 ? "" : "S") + " WAITING" : "REAL + SIM", title: "Flight Deck", desc: "Real and sim flights, footage as evidence", href: "#train/flights", dashed: !flights,
+      body: rcStats([[flights, "flights logged"], [aircraft, "aircraft"]]) })
+    + roomCard({ n: "04", tag: routine ? String(ft.today_name || "").toUpperCase() + " · " + String(routine.focus || "").split("(")[0].trim().toUpperCase() : "REST DAY", title: "Gym", desc: "Daily habits, gym days and the body map", href: "#train/gym", span: true,
+      body: habits.length ? rcStats(habits) : "" })
+    + roomCard({ n: "05", tag: "30 XP / ENTRY", title: "Journal", desc: "Write it as you'd say it", href: "#train/journal",
+      body: rcStats([[(hs.journal || {}).count || 0, "entries"], [fmt((hs.journal || {}).xp || 0), "XP"]]) });
+  setPage("custom hubp", roomHead("Train", "Five rooms where XP is earned. Log it as it happens.", right)
+    + '<div class="hub-grid">' + map + '<section class="rcards c3" aria-label="Rooms">' + cards + '</section></div>');
+}
+
+/* ---------- PROGRESS hub: attributes 0 to 1, four rooms ---------- */
+function renderProgressHub() {
+  var ov = DATA.overview || {}, an = DATA.analytics || {}, ch = DATA.challenges || {}, ac = DATA.achievements || {};
+  var stats = an.stats || {}, ms = milestoneCounts();
+  var right = '<div class="hstats">' + hstat("OVERALL", (ov.overall || 0).toFixed(2)) + hstat("TOTAL XP", fmt(ov.total_xp || 0)) + hstat("MILESTONES", ms.done, ms.total) + '</div>';
+  var list = ORDER.map(function (k) { var s = stats[k] || {}; return { k: k, lvl: s.average_level || 0, xp: s.xp || 0 }; })
+    .sort(function (a, b) { return (b.lvl - a.lvl) || (b.xp - a.xp); });
+  var leaves = {};
+  ORDER.forEach(function (k) {
+    leaves[k] = (function count(n) { var kids = (n && n.children) || {}; var names = Object.keys(kids); return names.length ? names.reduce(function (s, x) { return s + count(kids[x]); }, 0) : (n ? 1 : 0); })((ov.tree || {})[k]);
+  });
+  var bars = list.map(function (s, i) {
+    return '<div' + (i === 0 && s.lvl > 0 ? ' class="top"' : "") + '><div class="ab-h"><b>' + s.k + '</b><span><b>' + s.lvl.toFixed(2) + '</b> <small>· ' + fmt(s.xp) + ' XP' + (i === 0 && s.lvl > 0 ? " · strongest" : "") + '</small></span></div>' + pb(s.lvl * 100, i === 0) + '</div>';
+  }).join("");
+  var mostXp = list.slice().sort(function (a, b) { return b.xp - a.xp; })[0];
+  var note = mostXp && list[0] && mostXp.k !== list[0].k && leaves[mostXp.k]
+    ? '<p class="note">' + mostXp.k + ' has the most XP but spreads it over ' + leaves[mostXp.k] + ' skills, so it moves slowest.</p>' : "";
+  var zero = list.filter(function (s) { return s.lvl === 0; }).map(function (s) { return s.k; });
+  var map = '<section class="hub-map" aria-label="Attributes"><div class="hm-head"><span>ATTRIBUTES</span><span>0.00 to 1.00</span></div><div class="attrbars">' + bars + '</div>' + note
+    + (zero.length ? '<div class="hm-foot"><div><small>UNTOUCHED</small><b>' + esc(zero.join(", ")) + ' at 0.00</b></div><a href="#progress/challenges">set a challenge &rarr;</a></div>' : "") + '</section>';
+
+  var cats = ORDER.map(function (k) { return [k, Object.keys((((ov.tree || {})[k]) || {}).children || {}).length]; }).sort(function (a, b) { return b[1] - a[1]; });
+  var totalLeaves = ORDER.reduce(function (s, k) { return s + leaves[k]; }, 0);
+  var catbar = '<div class="catbar">' + cats.map(function (c) { return '<span style="flex:' + Math.max(1, c[1]) + '" title="' + c[0] + ': ' + c[1] + ' categories">' + c[0] + ' ' + c[1] + '</span>'; }).join("") + '</div>';
+  var hs = an.hub_summary || {};
+  var hubKeys = Object.keys(hs).sort(function (a, b) { return (hs[b].xp || 0) - (hs[a].xp || 0); });
+  var awards = hubKeys.reduce(function (s, k) { return s + (hs[k].count || 0); }, 0);
+  var nextLines = (ac.tracks || []).map(function (t) {
+    var m = (t.milestones || []).filter(function (x) { return !x.unlocked; })[0];
+    return m ? '<div class="kv"><span>' + esc(t.label) + ' · next <b>' + esc(m.title) + '</b> at L' + m.level_threshold + '</span><b>L' + (t.current_level || 0) + '</b></div>' : "";
+  }).join("");
+  var sugg = (ch.suggestions || [])[0];
+  var active = (ch.active_goals || []).length;
+  var cards = roomCard({ n: "01", tag: "7 STATS · " + totalLeaves + " SKILLS", title: "Skill Tree", desc: "Stat, category, group, skill. Skills with a page open it.", href: "#progress/tree",
+      body: catbar + '<p>categories per stat</p>' })
+    + roomCard({ n: "02", tag: hubKeys.length + " HUBS REPORTING", title: "Stats", desc: "XP over time, by hub and by category", href: "#progress/stats",
+      body: rcStats(hubKeys.slice(0, 2).map(function (k) { return [fmt(hs[k].xp || 0), k + " XP"]; }).concat([[awards, "awards"]])) })
+    + roomCard({ n: "03", tag: ms.done + " / " + ms.total + " CLEARED", title: "Achievements", desc: "Skill milestones and the Ogun titles they carry", href: "#progress/achievements",
+      body: '<div style="display:grid;gap:6px">' + (nextLines || '<p>Every milestone cleared.</p>') + '</div>' })
+    + roomCard({ n: "04", tag: active ? active + " ACTIVE" : "NONE ACTIVE", title: "Challenges", desc: "Timed XP goals you set yourself", href: "#progress/challenges", dashed: !active,
+      body: rcStats([[active, "active"], [(ch.expired_goals || []).length, "expired"], [(ch.completed_goals || []).length, "completed"]])
+        + (sugg ? '<p>Suggested: ' + esc(sugg.title || sugg.label || "") + ' · ' + fmt(sugg.target_xp || 50) + ' XP in ' + (sugg.duration_days || 7) + ' days</p>' : "") });
+  setPage("custom hubp", roomHead("Progress", "What the work has added up to, and what to aim at next.", right)
+    + '<div class="hub-grid">' + map + '<section class="rcards" aria-label="Rooms">' + cards + '</section></div>');
 }
 
 /* ---------- analytics: cards + a cumulative-XP-over-time graph, ported
@@ -1076,11 +1515,11 @@ function renderAnalytics() {
     var cats = (an.full_category_rollup || {})[anStat] || [];
     body += '<div class="sec" style="margin-top:6px">' + anStat + ' CATEGORIES</div>' + (cats.length ? cats.slice().sort(function (a, b) { return (b.xp || 0) - (a.xp || 0); }).map(function (c) {
       return '<div class="hb" style="grid-template-columns:1fr 60px 70px"><span title="' + esc(c.category || "") + '">' + esc((c.category || "").toUpperCase()) + '</span><em>' + (c.average_level || 0).toFixed(2) + '</em><em>' + fmt(c.xp || 0) + ' XP</em></div>';
-    }).join("") : empty("No category breakdown for " + anStat + " yet.")) + '<a class="btn" href="#tree/' + anStat + '"><span>OPEN ' + anStat + ' TREE</span></a>';
+    }).join("") : empty("No category breakdown for " + anStat + " yet.")) + '<a class="btn" href="#progress/tree/' + anStat + '"><span>OPEN ' + anStat + ' TREE</span></a>';
   }
   var hubs = Object.keys(an.hub_summary || {}).map(function (h) {
     var v = an.hub_summary[h];
-    return '<a class="hubc" href="#' + h + '"><span>' + h.toUpperCase() + '</span><b>' + fmt(v.xp) + ' XP</b><small>' + v.count + ' awards</small></a>';
+    return '<a class="hubc" href="' + hubHref(h) + '"><span>' + h.toUpperCase() + '</span><b>' + fmt(v.xp) + ' XP</b><small>' + v.count + ' awards</small></a>';
   }).join("");
   var topCats = (an.category_rollup || []).slice(0, 10).map(function (c) {
     return '<div class="hb"><span>' + esc(c.name || c.category || "") + '</span><div class="pb"><i style="width:' + Math.round((c.average_level ? (c.average_level - Math.floor(c.average_level)) * 100 : 0)) + '%"></i></div><em>' + fmt(c.xp || 0) + ' XP</em></div>';
@@ -1169,7 +1608,8 @@ function renderTree(initial) {
     treeState.path = bestChainFrom(tree[treeState.stat]);
   }
 
-  var cols = "", node = tree[treeState.stat], lvl = 0, crumb = [treeState.stat];
+  var slugs = ov.capability_slugs || {};
+  var cols = "", node = tree[treeState.stat], lvl = 0, crumb = [treeState.stat], picked = null;
   while (node && node.children && Object.keys(node.children).length) {
     var kids = node.children;
     var names = Object.keys(kids);
@@ -1178,7 +1618,11 @@ function renderTree(initial) {
       var c = kids[name];
       var hasKids = c.children && Object.keys(c.children).length;
       if (!hasKids) {
-        return '<button type="button" class="row' + (name === selName ? " sel" : "") + (c.xp ? "" : " dim") + '" data-l="' + lvl + '" data-n="' + esc(name) + '">' + mini(c.level_progress || 0, c.level || 0) + '<b>' + esc(name) + '</b><small>' + fmt(c.xp || 0) + ' XP</small><span class="r">' + (c.xp ? Math.round(c.level_progress || 0) + "%" : "-") + '</span></button>';
+        // A skill with its own capability page opens it (#learn/concepts/<slug>);
+        // any other skill shows its details under the columns.
+        var slug = c.competency_id ? slugs[c.competency_id] : null;
+        if (name === selName) picked = { name: name, node: c, slug: slug };
+        return '<button type="button" class="row' + (name === selName ? " sel" : "") + (c.xp ? "" : " dim") + '" data-l="' + lvl + '" data-n="' + esc(name) + '"' + (slug ? ' data-skill="' + esc(slug) + '"' : "") + '>' + mini(c.level_progress || 0, c.level || 0) + '<b>' + esc(name) + '</b><small>' + fmt(c.xp || 0) + ' XP' + (slug ? " · page" : "") + '</small><span class="r">' + (slug ? "&rsaquo;" : (c.xp ? Math.round(c.level_progress || 0) + "%" : "-")) + '</span></button>';
       }
       var count = Object.keys(c.children).length;
       var avg = c.average_level || 0;
@@ -1194,12 +1638,22 @@ function renderTree(initial) {
     }
   }
 
+  var detail = "";
+  if (picked) {
+    var pn_ = picked.node;
+    detail = '<div class="tree-detail"><div><b>' + esc(picked.name) + '</b><small>' + esc(crumb.concat([picked.name]).join(" / ")) + '</small></div>'
+      + '<div class="kv"><span>Level</span><b>' + (pn_.level || 0) + '</b></div>'
+      + '<div class="kv"><span>XP</span><b>' + fmt(pn_.xp || 0) + '</b></div>'
+      + '<div class="kv"><span>To next level</span><b>' + fmt(pn_.xp_to_next_level || 0) + ' XP</b></div>'
+      + '<div class="btns h"><a class="btn" href="#train/ops"><span>LOG HOURS</span></a><a class="btn" href="#train/projects"><span>LOG PROJECT</span></a></div></div>';
+  }
   setPage("g1 fill",
-    pn("SKILL TREE", esc(crumb.join(" / ")), '<div class="tabs">' + tabs + '</div><div class="cols">' + cols + '</div><p class="note">Click a group to open it, click a skill to open its page. Dim rows have no XP yet.</p>')
+    pn("SKILL TREE", esc(crumb.join(" / ")), '<div class="tabs">' + tabs + '</div><div class="cols">' + cols + '</div>' + detail + '<p class="note">Click a group to open it. Skills marked &rsaquo; open their own page; other skills show their details here. Dim rows have no XP yet.</p>')
   );
   page.onclick = function (e) {
     var s = e.target.closest("[data-s]"), r = e.target.closest("[data-l]");
     if (s) { treeState = { stat: s.dataset.s, path: [] }; renderTree(); return; }
+    if (r && r.dataset.skill) { location.hash = "#learn/concepts/" + encodeURIComponent(r.dataset.skill); return; }
     if (r) {
       var lvl2 = +r.dataset.l;
       treeState.path = treeState.path.slice(0, lvl2).concat([r.dataset.n]);
@@ -1236,33 +1690,67 @@ function positionHotspots() {
 }
 
 /* ---------- router ---------- */
+function parseRoute() {
+  var parts = (location.hash || "#overview").slice(1).split("/").filter(function (p) { return p !== ""; });
+  var head = parts[0] || "overview";
+  if (LEGACY_ROUTES[head]) {
+    parts = LEGACY_ROUTES[head].split("/").concat(parts.slice(1));
+    head = parts[0];
+    history.replaceState(null, "", location.pathname + location.search + "#" + parts.join("/"));
+  }
+  var w = WING_BY_KEY[head];
+  if (!w) return { wing: null, room: null, extra: [], crumbExtra: null };
+  var room = parts[1] && w.rooms.some(function (r) { return r[0] === parts[1]; }) ? parts[1] : null;
+  return { wing: head, room: room, extra: room ? parts.slice(2) : [], crumbExtra: null };
+}
 function route() {
-  var hash = (location.hash || "#overview").slice(1);
-  var parts = hash.split("/");
-  var view = parts[0] || "overview";
-  if (NAV.filter(function (n) { return n[0] === view; }).length === 0 && view !== "tree" && view !== "skill") view = "overview";
+  // A redirect back from a form sets the hash before the first data fetch
+  // has finished; that hashchange used to run here with no data and throw.
+  // The fetch calls route() itself once data arrives.
+  if (!DATA) return;
+  RT = parseRoute();
   closeDet();
-  root.setAttribute("data-view", view);
-  renderChrome(view);
-  if (view === "overview") { renderOverview(); return; }
-  if (view === "execution") { renderExecution(); return; }
-  if (view === "flights") { renderFlights(); return; }
-  if (view === "challenges") { renderChallenges(); return; }
-  if (view === "tasks") { renderTasks(); return; }
-  if (view === "fitness") { renderFitness(); setTimeout(positionHotspots, 300); return; }
-  if (view === "journal") { renderJournal(); return; }
-  if (view === "learning") { renderLearning(); return; }
-  if (view === "analytics") { renderAnalytics(); return; }
-  if (view === "achievements") { renderAchievements(); return; }
-  if (view === "tree") { renderTree(parts[1] || treeState.stat); return; }
-  if (view === "skill") { renderSkillPage(parts[1] || ""); return; }
+  // Each view sets its own page.onclick. Clear the last one first, so a
+  // view that doesn't set one never runs another view's handler.
+  page.onclick = null;
+  var key = RT.wing ? RT.wing + (RT.room ? "/" + RT.room : "") : "overview";
+  var isSkill = key === "learn/concepts" && !!RT.extra[0];
+  if (isSkill) {
+    if (lastHash && lastHash.indexOf("#learn/concepts/") !== 0) skillCameFrom = lastHash.indexOf("#progress/tree") === 0 ? lastHash : null;
+  } else skillCameFrom = null;
+  if (lastHash !== location.hash) page.scrollTop = 0;
+  lastHash = location.hash;
+  root.setAttribute("data-view", !RT.wing ? "overview" : !RT.room ? "hub" : isSkill ? "skill" : ROOM_VIEW[key]);
+  if (RT.wing) root.setAttribute("data-wing", RT.wing); else root.removeAttribute("data-wing");
+  renderChrome();
+  switch (key) {
+    case "overview": renderOverview(); return;
+    case "learn": renderLearnHub(); return;
+    case "learn/library": renderLibrary(); return;
+    case "learn/concepts": if (isSkill) renderSkillPage(RT.extra[0]); else renderConceptRoom(); return;
+    case "learn/notebook": renderNotebookRoom(); return;
+    case "learn/import": renderImportRoom(); return;
+    case "train": renderTrainHub(); return;
+    case "train/ops": renderTasks(); return;
+    case "train/projects": renderExecution(); return;
+    case "train/flights": renderFlights(); return;
+    case "train/gym": renderFitness(); setTimeout(positionHotspots, 300); return;
+    case "train/journal": renderJournal(); return;
+    case "progress": renderProgressHub(); return;
+    case "progress/tree": renderTree(RT.extra[0] || treeState.stat); return;
+    case "progress/stats": renderAnalytics(); return;
+    case "progress/achievements": renderAchievements(); return;
+    case "progress/challenges": renderChallenges(); return;
+  }
 }
 window.addEventListener("hashchange", route);
 
 /* ---------- boot ---------- */
+var RETURN_EXTRA = "";  // one-shot query string for the first data fetch after a redirect
 function fetchData(dayKey) {
   DAY = dayKey || DAY;
   var url = "/operator/hud/data" + (DAY ? "?day=" + encodeURIComponent(DAY) : "");
+  if (RETURN_EXTRA) { url += (url.indexOf("?") < 0 ? "?" : "&") + RETURN_EXTRA; RETURN_EXTRA = ""; }
   return fetch(url).then(function (r) { return r.json(); }).then(function (d) {
     DATA = d; DAY = d.day_key;
     return d;
@@ -1272,9 +1760,18 @@ function handleReturnParams() {
   var qs = new URLSearchParams(location.search);
   var hudView = qs.get("hud_view");
   var error = qs.get("error"), output = qs.get("output"), logged = qs.get("logged"), day = qs.get("day");
+  var created = qs.get("created");
   if (error) toast(error);
   else if (logged) toast("Logged");
+  else if (created) toast("Saved");
   else if (output) toast(output.split("\n")[0]);
+  // The Journal's "just saved / couldn't save" banner is built server-side
+  // from these two params. They used to be dropped here, so the banner never
+  // showed after saving an entry. Pass them to the first data fetch.
+  if ((created || error) && (hudView === "journal" || hudView === "train/journal")) {
+    RETURN_EXTRA = [created ? "created=" + encodeURIComponent(created) : "", error ? "error=" + encodeURIComponent(error) : ""].filter(Boolean).join("&");
+  }
+  if (output && hudView === "learn/import") learningState.lastOutput = output;
   if (day) DAY = day;
   if (hudView) location.hash = "#" + hudView;
   if (qs.toString()) history.replaceState(null, "", location.pathname + location.hash);

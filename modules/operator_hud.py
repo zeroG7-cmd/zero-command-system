@@ -25,7 +25,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, redirect, request, url_for
 
 from modules.operator import get_operator_dashboard_data
 from modules.operator_analytics import get_analytics_dashboard_data
@@ -41,6 +41,43 @@ from modules.operator_learning import get_learning_hub_data
 operator_hud_bp = Blueprint("operator_hud", __name__, url_prefix="/operator/hud")
 
 _WEEKDAY_TO_KEY = {0: "mon", 1: "tue", 2: "wed", 3: "thu", 4: "fri", 5: "sat", 6: "sun"}
+
+
+# Every hub used to have its own standalone page, in the old layout, before
+# the HUD existed. Those pages are still registered (their POST/API routes
+# live on the same blueprints and the HUD uses them), so anything that still
+# linked to one - the home screen's speech bubble, a redirect after an
+# action, the old pages' own sidebar - dropped you out of the HUD into the
+# old design. Rather than chase every link, any GET for one of those pages
+# is sent to the matching HUD view here, in one place.
+# `?legacy=1` still opens the old page, for debugging only.
+LEGACY_PAGE_TO_HUD_VIEW = {
+    "operator_learning.dashboard": "learn/library",
+    "operator_tasks.dashboard": "train/ops",
+    "operator_fitness.dashboard": "train/gym",
+    "operator_journal.dashboard": "train/journal",
+    "operator_execution.dashboard": "train/projects",
+    "operator_flights.dashboard": "train/flights",
+    "operator_challenges.dashboard": "progress/challenges",
+    "operator_analytics.dashboard": "progress/stats",
+    "operator_achievements.dashboard": "progress/achievements",
+    "operator.capability": "learn/concepts",  # /operator/capabilities/<slug> -> #learn/concepts/<slug>
+}
+# Query params the HUD knows how to show after a redirect (toast / day picker).
+_FORWARDED_PARAMS = ("output", "error", "logged", "day", "created")
+
+
+@operator_hud_bp.before_app_request
+def legacy_pages_to_hud():
+    if request.method != "GET" or request.args.get("legacy") == "1":
+        return None
+    view = LEGACY_PAGE_TO_HUD_VIEW.get(request.endpoint or "")
+    if not view:
+        return None
+    if request.endpoint == "operator.capability":
+        view = f"{view}/{(request.view_args or {}).get('slug', '')}"
+    params = {k: request.args[k] for k in _FORWARDED_PARAMS if request.args.get(k)}
+    return redirect(url_for("operator.dashboard", hud_view=view, **params))
 
 
 def _safe(getter, *args, **kwargs) -> tuple[Any, str | None]:

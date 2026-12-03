@@ -7,7 +7,7 @@
     {"id": "office",   "name": "OFFICE",       "endpoint": "business_office.office",         "zone": [-13, -10, -4.5, -1], "station": [-5.6, -5], "exit": [-2.8, -5], "label": [-8.75, 3.0, -5.5]},
     {"id": "operator", "name": "OPERATOR DEV", "endpoint": "operator.dashboard",             "zone": [4.5, -10, 13, -1],   "station": [5.6, -5],  "exit": [2.8, -5],  "label": [8.75, 3.0, -5.5]},
     {"id": "lab",      "name": "DIGITAL LAB",  "endpoint": "research_development.dashboard", "zone": [-13, -1, -4.5, 8],   "station": [-5.6, 3],  "exit": [-2.8, 3],  "label": [-8.75, 3.0, 3.5]},
-    {"id": "flight",   "name": "FLIGHT PAD",   "endpoint": "operator_flights.dashboard",     "circle": [0, 12.6, 3.2],     "station": [0, 10.6],  "exit": [0, 9.4],   "label": [0, 4.6, 12.6]},
+    {"id": "flight",   "name": "FLIGHT PAD",   "endpoint": "operator.dashboard", "hash": "#train/flights", "circle": [0, 12.6, 3.2],     "station": [0, 10.6],  "exit": [0, 9.4],   "label": [0, 4.6, 12.6]},
     {"id": "living",   "name": "LIVING AREA",  "endpoint": null,                             "zone": [-4.5, -10, 4.5, 8],  "label": [0, 2.6, -6]},
     {"id": "locked",   "name": "LOCKED ROOM",  "endpoint": null, "locked": "Locked for now. A new room opens here when it's earned.", "zone": [4.5, -1, 13, 8], "label": [8.75, 2.6, 3.5]}
   ],

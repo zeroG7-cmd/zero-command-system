@@ -494,6 +494,78 @@ def _read_text(path: Path | None) -> str:
         return ""
 
 
+def get_notebook_index() -> dict[str, Any]:
+    """Every unit that has notebook work in it, across all courses, for the
+    HUD's Notebook room.
+
+    A unit is listed when any of its evidence files has real content, or it
+    is completed, or it is the course's current unit. Each row says which
+    evidence the unit has and which it still needs, so the room can show
+    what's blocking completion before the operator tries.
+    """
+    rows: list[dict[str, Any]] = []
+    totals = {"units_with_notes": 0, "reflections": 0, "evidence_sets": 0}
+    for track in _track_paths():
+        try:
+            metadata = _load_json(track / "metadata.json")
+            progress = _load_json(track / "progress.json")
+        except (FileNotFoundError, ValueError, OSError):
+            continue
+        units = metadata.get("units", [])
+        requirements = [r for r in metadata.get("evidence_requirements", []) if str(r.get("path", "")).strip()]
+        if not units or not requirements:
+            continue
+        completed_ids = set(progress.get("completed_units", []))
+        current_index = max(0, min(int(progress.get("current_unit_index", 0)), len(units) - 1))
+        for index, unit in enumerate(units):
+            unit_rel = str(unit.get("path", "")).strip()
+            if not unit_rel:
+                continue
+            unit_path = track / unit_rel
+            checks = []
+            newest = 0.0
+            for requirement in requirements:
+                rel = str(requirement["path"]).strip()
+                path = unit_path / rel
+                passed = _meaningful_text(path)
+                if passed:
+                    newest = max(newest, path.stat().st_mtime)
+                    if rel == "notes.md":
+                        totals["units_with_notes"] += 1
+                    elif rel == "reflection.md":
+                        totals["reflections"] += 1
+                checks.append({"name": requirement.get("name", rel), "passed": passed, "evidence": rel.startswith("evidence/")})
+            if any(c["passed"] and c["evidence"] for c in checks):
+                totals["evidence_sets"] += 1
+            is_completed = str(unit.get("id")) in completed_ids
+            is_current = index == current_index
+            if not (newest or is_completed or is_current):
+                continue
+            rows.append({
+                "track_id": metadata.get("id", track.name),
+                "track_title": metadata.get("title", track.name),
+                "provider": metadata.get("provider", ""),
+                "unit_id": unit.get("id"),
+                "unit_title": unit.get("title", unit.get("id", "Unit")),
+                "completed": is_completed,
+                "is_current": is_current,
+                "checks": [{"name": c["name"], "passed": c["passed"]} for c in checks],
+                "passed_count": sum(1 for c in checks if c["passed"]),
+                "required_count": len(checks),
+                "modified": datetime.fromtimestamp(newest, timezone.utc).isoformat() if newest else None,
+            })
+    rows.sort(key=lambda r: (r["modified"] or "", r["is_current"]), reverse=True)
+    return {"units": rows, **totals}
+
+
+@operator_learning_bp.get("/notebook-index")
+def notebook_index():
+    try:
+        return jsonify(get_notebook_index())
+    except Exception as error:
+        return jsonify({"error": str(error)}), 500
+
+
 @operator_learning_bp.get("/tracks/<track_id>/notebook")
 def notebook(track_id: str):
     try:
@@ -732,7 +804,7 @@ def _write_completion_receipt(
     (receipts_dir / filename).write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
-def _back(**params: Any):
+def _back(view: str = "learn/import", **params: Any):
     # Redirects into the HUD shell (modules/operator_hud.py) rather than
     # this hub's own standalone page, so a real <form> POST from the HUD's
     # Learning view (Import Course, Reconcile Boot.dev, Progress Import)
@@ -741,7 +813,7 @@ def _back(**params: Any):
     # on its own for direct/legacy links. The notebook drawer's own actions
     # (notebook save, evidence upload, mark-complete) are fetch()-driven
     # and the HUD calls them directly, so they don't need this helper.
-    return redirect(url_for("operator.dashboard", hud_view="learning", **params))
+    return redirect(url_for("operator.dashboard", hud_view=view, **params))
 
 
 @operator_learning_bp.route("/")
@@ -786,14 +858,17 @@ def complete_current_unit(track_id: str):
     except Exception:
         pass
 
+    engine_ok = False
     try:
         args = [track_id]
         if unit_id:
             args += ["--unit-id", unit_id]
         result = _run("complete_unit.py", args=args)
         output = (result.stdout + "\n" + result.stderr).strip()
+        engine_ok = result.returncode == 0
     except Exception as error:
         output = f"LEARNING ENGINE ERROR\n{error}"
+    just_completed = False
 
     if track is not None and completed_unit is not None and reward is not None:
         try:
@@ -814,7 +889,18 @@ def complete_current_unit(track_id: str):
         except Exception:
             pass  # the receipt is a notification side-channel, never worth failing the request over
 
-    return redirect(url_for("operator_learning.dashboard", output=output[-5000:]))
+    # The HUD calls this with fetch() and asks for JSON, so it can tell the
+    # operator what actually happened instead of always saying "done".
+    # A plain form POST (no JSON asked for) lands back in the HUD, never on
+    # the old standalone Learning page.
+    if request.accept_mimetypes.best == "application/json":
+        return jsonify({
+            "ok": engine_ok,
+            "completed": just_completed,
+            "already_completed": was_already_completed,
+            "output": output[-2000:],
+        }), (200 if engine_ok else 500)
+    return _back("learn/library", output=output[-5000:])
 
 
 @operator_learning_bp.post("/import")

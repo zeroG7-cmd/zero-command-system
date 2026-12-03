@@ -108,7 +108,7 @@ def home_legacy():
 
 @app.route("/tasks")
 def legacy_tasks_redirect():
-    return redirect(url_for("operator_tasks.dashboard"), code=302)
+    return redirect(url_for("operator.dashboard") + "#train/ops", code=302)
 
 @app.route("/zerogravity")
 def zerogravity_dashboard():

@@ -202,7 +202,7 @@ def _learning_lines(away: bool) -> list[dict[str, str]]:
         text = f"{card['title']}: {card['completed_count']} of {card['unit_count']} done.{nxt}"
     root = ol._rnd_root()
     return [_line("operator", "LEARN", "gentle" if away else "next", text, _rel(track / "progress.json", root),
-                  url_for("operator_learning.dashboard"))]
+                  url_for("operator.dashboard") + "#learn/library")]
 
 
 # ---------------------------------------------------------------- lab (Shadow)

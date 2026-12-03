@@ -70,8 +70,13 @@ const ROOM = Object.fromEntries(LAYOUT.rooms.map(r => [r.id, r]));
 const fromRoom = (() => {   // which room did we just come back from?
   let path = ""; try { path = new URL(document.referrer).pathname; } catch (e) { return null; }
   if (!path || path === "/" || path.startsWith("/home")) return null;
-  const hit = LAYOUT.rooms.filter(r => r.route && path.startsWith(new URL(r.route, location.href).pathname))
-    .sort((a, b) => b.route.length - a.route.length)[0];
+  // Two rooms can share a page (the Flight Pad opens the Operator HUD at
+  // #flights). The referrer never carries the #hash, so match on the path and
+  // prefer the room without a hash: coming back from the HUD puts Zero
+  // outside Operator Dev, not on the pad.
+  const pathOf = r => new URL(r.route, location.href).pathname;
+  const hit = LAYOUT.rooms.filter(r => r.route && path.startsWith(pathOf(r)))
+    .sort((a, b) => (pathOf(b).length - pathOf(a).length) || (a.route.includes("#") - b.route.includes("#")))[0];
   return hit ? hit.id : null;
 })();
 const isBoot = !store.get("zc_booted");
