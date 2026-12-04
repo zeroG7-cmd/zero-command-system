@@ -42,6 +42,7 @@ from modules.operator_challenges import bp as operator_challenges_bp
 from modules.shadow import shadow_bp
 from modules.business_office import business_office_bp
 from modules.home_brief import home_brief_bp
+from modules.lab_reports import bp as lab_reports_bp
 from flask import redirect, url_for
 
 
@@ -85,6 +86,7 @@ app.register_blueprint(operator_challenges_bp)
 app.register_blueprint(shadow_bp)
 app.register_blueprint(business_office_bp)
 app.register_blueprint(home_brief_bp)  # GET /home/brief - the home screen speech bubble
+app.register_blueprint(lab_reports_bp)  # /lab/* - Digital Lab > Reports & Evidence (Dec 3)
 
 @app.route("/")
 def home():
